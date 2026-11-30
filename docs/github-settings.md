@@ -60,7 +60,14 @@
 | 规则 | `deletion`（禁止删分支）、`non_fast_forward`（禁止强推） |
 | 未勾 | Require a pull request、Require status checks（单人开发会把自己卡住） |
 
-**顺序上那个坑已经绕过了**：强推是在转 public 之前完成的，所以没有被自己拦住。现在这条规则会拒绝一切强推，`git push --force` 会返回 `protected branch hook declined`；确实需要改写历史时，先停用：
+**顺序上那个坑已经绕过了**：强推是在转 public 之前完成的，所以没有被自己拦住。现在这条规则会拒绝一切强推，实测强推返回：
+
+```
+remote: - Cannot force-push to this branch
+ ! [remote rejected] f7acad0 -> main (push declined due to repository rule violations)
+```
+
+确实需要改写历史时，先停用：
 
 ```bash
 gh api -X DELETE repos/fanmr/echorosetta/rulesets/28334384   # 删掉
