@@ -40,9 +40,15 @@ let qrTriedAt = 0;
 let lastStatus = { logged_in: false, poller: {}, qr: {} };
 
 // 没在采集时只能点「启动」，在采集时只能点「停止」
-function setPollerButtons(running) {
-  $('btn-start').disabled = running;
-  $('btn-stop').disabled = !running;
+// 样式也跟着走：能按的那个用品牌蓝（primary），另一个退回 ghost 灰，
+// 否则采集中会出现「蓝色的启动按钮是灰的、白色的停止按钮才是能点的」这种反直觉画面
+// stopping 期间两个都禁掉：线程还没退出，此时点「启动」后端不会真的重启（start 见到线程活着就返回）
+function setPollerButtons(running, stopping = false) {
+  const start = $('btn-start'), stop = $('btn-stop');
+  start.disabled = running || stopping;
+  stop.disabled = !running || stopping;
+  start.className = (!running && !stopping) ? 'primary' : 'ghost';
+  stop.className = (running && !stopping) ? 'primary' : 'ghost';
 }
 
 async function refreshStatus() {
@@ -57,7 +63,7 @@ async function refreshStatus() {
   $('st-state').textContent = !s.logged_in ? '未登录'
     : (p.stopping ? '停止中…' : (running ? '运行中' : '已停止'));
   $('st-detail').textContent = p.last_error ? ('错误：' + p.last_error) : (running ? '正常' : '');
-  setPollerButtons(running);
+  setPollerButtons(running, !!p.stopping);
   $('st-user').textContent = s.logged_in ? ('已登录 ' + s.user_id) : '未登录';
   $('st-token').textContent = p.token_age == null ? '' :
     ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
