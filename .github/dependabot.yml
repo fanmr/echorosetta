@@ -18,3 +18,11 @@ updates:
     commit-message:
       prefix: "docker"
     open-pull-requests-limit: 3
+    # 基础镜像的 Python 主版本不自动提：换解释器要连带改
+    # Dockerfile、CI 的 python-version、README 徽章、CONTRIBUTING 四处，
+    # 还要真跑一遍 tarfile / http.server 相关代码，不适合 Dependabot 一个 PR 改掉。
+    # 次版本与补丁（3.12.x → 3.12.y）照常提。
+    ignore:
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
