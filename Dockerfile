@@ -1,4 +1,4 @@
-FROM python:3.12-alpine
+FROM python:3.15-alpine
 
 # 只为时区；没有其它依赖，构建不需要联网装包
 RUN apk add --no-cache tzdata
