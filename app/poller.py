@@ -12,7 +12,8 @@ from .config import DATA_DIR
 
 REFRESH = 4 * 3600          # serviceToken 4 小时换一次
 MAX_KNOWN = 5000            # 去重集合上限
-DEVICE_GAP = 0.3            # 多台音箱之间隔一下，别把请求挤在同一毫秒
+GAP_MIN = 0.15              # 台间最小间隔：再小请求就挤到一起了
+GAP_MAX = 1.0               # 台间最大间隔：别为了一台音箱等太久
 
 
 class Poller:
@@ -36,6 +37,8 @@ class Poller:
             "last_push_error": "",
             # 每台音箱单独记状态：一台出错不该让整页都显示「错误」
             "devices": [],
+            # 上一轮的实际周期（含请求与轮末等待）：台数多时它会被拉长
+            "cycle": 0,
         }
         self._known = set()
         self._restored = {"days": 0, "today": 0, "last": ""}
@@ -190,6 +193,25 @@ class Poller:
     def _multi(self):
         return len(self.cfg.devices) > 1
 
+    @property
+    def _interval(self):
+        return max(1.0, float(self.cfg.get("poller", "interval", default=1.5)))
+
+    def _device_gap(self, n):
+        """台与台之间隔多久：把「整轮节奏」摊到各台，而不是每台固定 0.3 秒。
+
+        原先固定 0.3 秒 + 轮末再等 interval，N 台的每台周期是
+        N×(0.3 + 请求耗时) + interval —— 5 台就 2 秒开外，10 台接近 5 秒，
+        设的 1.5 秒完全失去意义。
+
+        现在 gap = interval / N：一轮总耗时 ≈ interval（请求本身耗时另算），
+        每台仍是「每 interval 被拉一次」。上下限是为了别让请求挤在一起，
+        也别为了一台音箱干等太久。
+        """
+        if n <= 1:
+            return 0.0
+        return max(GAP_MIN, min(GAP_MAX, self._interval / n))
+
     def _tag(self, dev):
         """多台时给日志加前缀，否则看不出是哪台在说话/报错。"""
         name = (dev or {}).get("name") or (dev or {}).get("miot_did")
@@ -280,14 +302,21 @@ class Poller:
                         self._refresh_token()
                     devs = self._resolve_devices()
                     self._sync_devices(devs)
+                    t0 = time.time()
+                    gap = self._device_gap(len(devs))
                     ok_n = 0
+                    broke = False
                     for i, dev in enumerate(devs):
                         if self._stop.is_set():
+                            broke = True
                             break
                         if self._poll_device(dev):
                             ok_n += 1
                         if i < len(devs) - 1:
-                            self._stop.wait(DEVICE_GAP)
+                            self._stop.wait(gap)
+                    if broke:
+                        # 被叫停时这轮是残的：别拿它的耗时覆盖「上轮」，也别再等
+                        break
                     if not ok_n:
                         # 一台都没成功：多半是 token 失效，抛出去让外层重置后重试
                         raise xiaomi.XiaomiError(self.state["last_error"] or "所有音箱都拉取失败")
@@ -303,10 +332,19 @@ class Poller:
                     self.state["last_error"] = msg
                     self._error(msg)
                     self.token = None            # 下轮重新换 token
+                    if self._stop.is_set():
+                        # 正要停：别在退出前还睡 5~30 秒，前端会一直显示「停止中」
+                        break
                     time.sleep(min(30, 5 + len(msg) // 20))
                     continue
-                self._stop.wait(max(1.0, float(
-                    self.cfg.get("poller", "interval", default=1.5))))
+                # 轮末补足到设定的间隔：一轮已经跑超了（台数多 / 接口慢）就不再多等，
+                # 这时每台本来就已经超过设定周期了，再等只会更慢
+                elapsed = time.time() - t0
+                rest = max(0.0, self._interval - elapsed)
+                # 记「一轮的实际周期」（含轮末等待），而不是纯请求耗时：
+                # 后者在请求很快时接近 0，页面上看不出节奏
+                self.state["cycle"] = round(elapsed + rest, 2)
+                self._stop.wait(rest)
         finally:
             self.state["running"] = False
             self.log("采集停止")
@@ -404,4 +442,6 @@ class Poller:
         # 已经叫停但线程还没退（可能正卡在 sleep 里）——前端据此把按钮先切过去
         s["stopping"] = self._stop.is_set() and self.alive
         s["token_age"] = int(time.time() - self.token_at) if self.token_at else None
+        s["interval"] = self._interval
+        s["device_gap"] = round(self._device_gap(len(self.cfg.devices)), 2)
         return s

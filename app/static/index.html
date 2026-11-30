@@ -47,6 +47,7 @@
         <div class="label">音箱</div>
         <div class="value" id="st-device">未选择</div>
         <div class="hint" id="st-hw"></div>
+        <div class="hint" id="st-pace"></div>
       </div>
       <div class="card">
         <div class="label">今日入库 / 本次推送</div>
@@ -103,8 +104,8 @@
   <section id="tab-device" class="tab-panel">
     <div class="card wide">
       <div class="label">要采集的音箱（可多选）</div>
-      <p class="hint">勾上的都会采集，每台各自轮询一轮。台数越多请求越密，
-        建议到「设置」把轮询间隔调大一些（比如两台 2 秒、三台 3 秒）。</p>
+      <p class="hint">勾上的都会采集。台与台之间的间隔由「轮询间隔 ÷ 台数」自动算，
+        不用手动调：两台时每 0.75 秒换一台、五台时每 0.3 秒换一台（默认 1.5 秒）。</p>
       <div class="row">
         <button class="ghost" id="btn-refresh-dev">刷新列表</button>
         <span class="hint" id="dev-sum">—</span>
@@ -120,8 +121,9 @@
       <div class="form">
         <label>轮询间隔（秒）
           <input type="number" id="cf-interval" min="1" max="60" step="0.5">
-          <span class="hint">越小越实时，但请求越频繁。默认 1.5，建议不低于 1；
-            每台音箱每轮各拉一次，选了两三台就往上调一点</span>
+          <span class="hint">「每台音箱多久被轮询一次」，默认 1.5 秒，建议不低于 1。
+            多台时这个时间会平均摊给各台（间隔 ÷ 台数），所以选了多台不用往上调；
+            接口慢或台数很多时，一轮跑不完会自动顺延，状态页能看到实际每轮耗时</span>
         </label>
         <label>每次拉取条数
           <input type="number" id="cf-limit" min="1" max="50" step="1">

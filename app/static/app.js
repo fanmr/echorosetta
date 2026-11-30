@@ -85,6 +85,12 @@ async function refreshStatus() {
     : (p.last_error || '');
   $('st-detail').textContent = err ? ('错误：' + err)
     : (p.last_push_error ? ('推送失败：' + p.last_push_error) : (running ? '正常' : ''));
+  // 轮询节奏：多台时台间间隔自动变小；接口慢或台数多，上轮耗时会超过设定值
+  const pace = [];
+  if (p.interval) pace.push('每台 ' + p.interval + ' 秒');
+  if (devs.length > 1 && p.device_gap) pace.push('台间 ' + p.device_gap + ' 秒');
+  if (p.cycle) pace.push('实际周期 ' + p.cycle + ' 秒');
+  $('st-pace').textContent = pace.join(' · ');
   $('st-count').textContent = (p.records || 0) + ' / ' + (p.pushed || 0);
   $('st-lastok').textContent = p.last_ok ? ('最后成功 ' + new Date(p.last_ok * 1000).toLocaleTimeString()) : '';
   $('st-last').textContent = p.last_record ? JSON.stringify(p.last_record, null, 2) : '—';

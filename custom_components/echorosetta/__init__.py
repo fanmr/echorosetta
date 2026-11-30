@@ -34,6 +34,22 @@ SIMULATE_SCHEMA = vol.Schema({vol.Required("query"): cv.string})
 # 实体名里常带的尾巴：「客厅音箱 播报」「… Play Text」
 _NAME_NOISE = ("playtext", "texttospeech", "tts", "语音播报", "播报", "语音")
 
+# 同一句话在两台音箱上的 ASR 结果，常差在标点、空白和「吧/啊」这类语气词上
+_QUERY_PUNCT = re.compile(r"[\s，,。.、！!？?：:；;~～\"'“”‘’()（）\[\]【】\-—_/]+")
+_QUERY_TAILS = ("吧", "啊", "呀", "呢", "嘛", "哦", "喔", "啦")
+
+
+def _norm_query(text):
+    """把一句话压成可比较的形式：去标点空白、去尾部语气词、转小写。
+
+    两台音箱都听到同一句时，rid 是各自生成的，rid 去重拦不住；
+    只剩文本比较这一道，而精确比较遇到「打开台灯」和「打开台灯。」就漏了。
+    """
+    s = _QUERY_PUNCT.sub("", str(text or "")).lower()
+    while len(s) > 1 and s.endswith(_QUERY_TAILS):
+        s = s[:-1]
+    return s
+
 
 def _norm_name(value):
     s = re.sub(r"[\s\-_·:：()（）\[\]【】/]+", "", str(value or "")).lower()
@@ -159,8 +175,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
             seen_key = did + ":" + rid
 
     # ② 去重：同一句只处理一次
-    # 两个来源：① 小米云常把一句记两条（rid 不同、相隔 1~2 秒）；
-    #           ② 同时跑着多个采集器（本地调试实例 + Docker 容器）会各推一遍。
+    # 三个来源：① 小米云常把一句记两条（rid 不同、相隔 1~2 秒）；
+    #           ② 多台音箱同时听到同一句（rid 各自生成，rid 去重拦不住）；
+    #           ③ 同时跑着多个采集器（本地调试实例 + Docker 容器）会各推一遍。
     # 不去重的后果实测过：说一遍「打开北卧空调」，音箱把「好的，开了」说两遍。
     now = time.time()
     seen = info.get("seen_rids") or {}
@@ -168,12 +185,20 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "reason": "duplicate_rid"})
         return
-    last = info.get("last_query")
-    if last and last[0] == query and now - last[1] <= DEDUPE_WINDOW:
+    # 文本去重看「最近 N 句」，不是只看上一条：
+    # 客厅说完「打开台灯」、书房插了句「今天天气」，再来一遍不该被执行两次
+    key = _norm_query(query)
+    recent = info.get("recent_queries") or {}
+    if key and key in recent and now - recent[key] <= DEDUPE_WINDOW:
         hass.bus.async_fire("echorosetta_skipped", {
-            "query": query, "reason": "duplicate"})
+            "query": query, "device": dev, "reason": "duplicate"})
         return
-    info["last_query"] = (query, now)
+    if key:
+        recent[key] = now
+        if len(recent) > 20:      # 顺手清掉过期的，避免无限增长
+            recent = {k: v for k, v in recent.items() if now - v <= DEDUPE_WINDOW}
+        info["recent_queries"] = recent
+    info["last_query"] = (query, now)      # 保留：调试与老数据兼容用
     if seen_key:
         seen[seen_key] = now
         if len(seen) > 50:      # 顺手清掉过期的，避免无限增长
