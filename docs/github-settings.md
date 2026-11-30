@@ -2,7 +2,7 @@
 
 仓库：`github.com/fanmr/echorosetta`　当前：**Private**　首推时间：2026-11-29
 
-现状：远程 17 个提交、46 个文件（本地已积到 25 个提交、51 个文件，等改写历史后一次性重推），`LICENSE` / `README` / `CHANGELOG` / `SECURITY` / `CONTRIBUTING` / CI 工作流 / Issue 模板 / `dependabot.yml` / logo 全部就位。下面按左侧 Settings 菜单的顺序，标出**哪些现在就该点、哪些要等转 public、哪些不用碰**。
+现状（2026-11-30 19:22）：仓库已转 public，历史已压成**单个首提交**（`f7acad0 EchoRosetta 0.3.0`，51 个文件），`LICENSE` / `README` / `CHANGELOG` / `SECURITY` / `CONTRIBUTING` / CI 工作流 / Issue 模板 / `dependabot.yml` / logo 全部就位。下面按左侧 Settings 菜单的顺序，标出**哪些现在就该点、哪些要等转 public、哪些不用碰**。
 
 ---
 
@@ -44,24 +44,28 @@
 
 ---
 
-## 三、Branches / Rulesets —— 现在做不了，转 public 后再做
+## 三、Branches / Rulesets —— 已生效（2026-11-30 19:22）
 
-**实测（2026-11-30）：Free 计划的私有仓库既没有 Rulesets，也没有经典分支保护。** 两个接口都返回
+**实测**：Free 计划的私有仓库既没有 Rulesets，也没有经典分支保护，两个接口都返回
 
 > Upgrade to GitHub Pro or make this repository public to enable this feature.
 
-所以「保护 main」这件事只能等转 public 那一刻做。路径：Settings → Rules → Rulesets → **New branch ruleset**
+转 public 之后发现仓库里**已经存在**一个 `protect-main`（建自 11-29 19:59，私有期间不生效），内容正好是需要的两条，不用新建：
 
-| 字段 | 值 |
+| 项 | 值 |
 |---|---|
-| Ruleset Name | `protect-main` |
-| Enforcement status | **Active** |
-| Target branches | Include default branch |
-| 勾选规则 | **Restrict deletions**、**Block force pushes** |
-| 不勾 | Require a pull request（单人开发会把自己卡住） |
-| 不勾 | Require status checks（等 CI 稳定跑过几次再回来加） |
+| Ruleset | `protect-main`（id `28334384`） |
+| Enforcement | **Active** |
+| Target branches | 默认分支 `main`（`~DEFAULT_BRANCH`） |
+| 规则 | `deletion`（禁止删分支）、`non_fast_forward`（禁止强推） |
+| 未勾 | Require a pull request、Require status checks（单人开发会把自己卡住） |
 
-**顺序上有个坑**：`Block force pushes` 必须等「压成单个首提交 + 强推」**做完之后**再勾，否则那次强推会被自己拦住。`Restrict deletions` 随时可开，不影响。
+**顺序上那个坑已经绕过了**：强推是在转 public 之前完成的，所以没有被自己拦住。现在这条规则会拒绝一切强推，`git push --force` 会返回 `protected branch hook declined`；确实需要改写历史时，先停用：
+
+```bash
+gh api -X DELETE repos/fanmr/echorosetta/rulesets/28334384   # 删掉
+gh api repos/fanmr/echorosetta/rulesets/28334384             # 复查
+```
 
 ---
 
