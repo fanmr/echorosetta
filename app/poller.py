@@ -12,6 +12,7 @@ from .config import DATA_DIR
 
 REFRESH = 4 * 3600          # serviceToken 4 小时换一次
 MAX_KNOWN = 5000            # 去重集合上限
+DEVICE_GAP = 0.3            # 多台音箱之间隔一下，别把请求挤在同一毫秒
 
 
 class Poller:
@@ -31,6 +32,10 @@ class Poller:
             "pushed": 0,
             "today": 0,
             "last_record": None,
+            # webhook 推送失败单独记：音箱在正常采集，只是下游没收到
+            "last_push_error": "",
+            # 每台音箱单独记状态：一台出错不该让整页都显示「错误」
+            "devices": [],
         }
         self._known = set()
         self._restored = {"days": 0, "today": 0, "last": ""}
@@ -40,6 +45,9 @@ class Poller:
         # ——「打开洗干一体机」这种是会真的去开设备的。
         self._started = time.time()
         self._logged_in_warned = False
+        self._bad_warned = set()
+        self._last_error_logged = None
+        self._push_err_at = 0
 
     # ---------------- 日志 ----------------
     def log(self, msg, level="info"):
@@ -134,21 +142,121 @@ class Poller:
         self.token_at = time.time()
         self.log("serviceToken 已刷新")
 
-    def _resolve_device(self):
-        dev = self.cfg.get("device", default={}) or {}
-        if dev.get("mina_id") and dev.get("hardware"):
-            return dev
-        did = dev.get("miot_did")
-        if not did:
+    def _resolve_devices(self):
+        """选中的音箱 → 可轮询的列表（缺 mina_id / hardware 的现查一次补齐）。
+
+        设备列表只在确实有音箱缺字段时才请求，否则会变成每轮多打一次接口；
+        补齐后立刻回写配置，下一轮就不用再查。
+        """
+        devs = self.cfg.devices
+        if not devs:
             raise xiaomi.XiaomiError("还没有选择音箱")
-        for d in xiaomi.device_list(self.cfg.user_id, self.token, self.cfg.client_id):
-            if str(d.get("miotDID")) == str(did):
-                dev = {"miot_did": str(did), "mina_id": d.get("deviceID") or "",
-                       "hardware": d.get("hardware") or "", "name": d.get("name") or ""}
-                self.cfg.patch({"device": dev})
-                self.log("已解析音箱：%s（%s）" % (dev["name"], dev["hardware"]))
-                return dev
-        raise xiaomi.XiaomiError("设备列表里没找到这台音箱，请重新选择")
+        if all(d["mina_id"] and d["hardware"] for d in devs):
+            return devs
+        rows = xiaomi.device_list(self.cfg.user_id, self.token, self.cfg.client_id)
+        by_did = {str(r.get("miotDID")): r for r in rows}
+        out, changed, missing = [], False, []
+        for d in devs:
+            if d["mina_id"] and d["hardware"]:
+                out.append(d)
+                continue
+            r = by_did.get(d["miot_did"])
+            if not r:
+                # 留着它（mina_id 仍为空），由 _poll_device 标成「找不到」，
+                # 这样状态页能看见是哪台掉了，其余音箱照常采集
+                missing.append(d)
+                out.append(d)
+                continue
+            fixed = {"miot_did": d["miot_did"], "mina_id": r.get("deviceID") or "",
+                     "hardware": r.get("hardware") or "",
+                     "name": d["name"] or r.get("name") or ""}
+            if fixed != d:
+                changed = True
+                self.log("已解析音箱：%s（%s）" % (fixed["name"], fixed["hardware"]))
+            out.append(fixed)
+        if changed:
+            self.cfg.set_devices(out)
+        if missing:
+            # 一台找不到不该拖累其他音箱；但只提示一次，别每轮刷屏
+            msg = "设备列表里没找到「%s」，请到「音箱」页重新选择" % "、".join(
+                d["name"] or d["miot_did"] for d in missing)
+            if msg not in self._bad_warned:
+                self._bad_warned.add(msg)
+                self.log(msg, "warn")
+        return out
+
+    # ---------------- 多台音箱 ----------------
+    @property
+    def _multi(self):
+        return len(self.cfg.devices) > 1
+
+    def _tag(self, dev):
+        """多台时给日志加前缀，否则看不出是哪台在说话/报错。"""
+        name = (dev or {}).get("name") or (dev or {}).get("miot_did")
+        if not name or not self._multi:
+            return ""
+        return "[%s] " % name
+
+    def _device_state(self, dev):
+        """取（必要时新建）某台音箱的运行状态。"""
+        did = str((dev or {}).get("miot_did") or "")
+        with self._lock:
+            for row in self.state["devices"]:
+                if row.get("miot_did") == did:
+                    row["name"] = (dev or {}).get("name") or row.get("name") or did
+                    row["hardware"] = (dev or {}).get("hardware") or row.get("hardware") or ""
+                    return row
+            row = {"miot_did": did,
+                   "name": (dev or {}).get("name") or did,
+                   "hardware": (dev or {}).get("hardware") or "",
+                   "ok": None, "last_ok": 0, "last_error": "", "records": 0}
+            self.state["devices"].append(row)
+            return row
+
+    def _sync_devices(self, devs):
+        """状态列表跟着「当前选中的音箱」走，取消选择的那台不再显示。"""
+        keep = {str(d.get("miot_did") or "") for d in devs}
+        with self._lock:
+            self.state["devices"] = [r for r in self.state["devices"]
+                                     if r.get("miot_did") in keep]
+
+    def _error(self, msg, dev=None):
+        """同一条错误连续出现时只记一次，别把日志刷满。"""
+        key = (self._tag(dev), msg)
+        with self._lock:
+            dup = key == self._last_error_logged
+            self._last_error_logged = key
+        if not dup:
+            self.log("%s出错：%s" % (self._tag(dev), msg), "error")
+
+    def _poll_device(self, dev):
+        """拉一台音箱的记录。单台失败只记在自己头上，不影响别的音箱。"""
+        st = self._device_state(dev)
+        if not (dev.get("mina_id") and dev.get("hardware")):
+            msg = "在设备列表里没找到这台音箱，请到「音箱」页重新选择"
+            st["ok"] = False
+            st["last_error"] = msg
+            with self._lock:
+                self.state["last_error"] = msg
+            return False
+        try:
+            recs = xiaomi.conversations(
+                self.cfg.user_id, self.token, self.cfg.client_id,
+                dev["mina_id"], dev["hardware"],
+                int(self.cfg.get("poller", "limit", default=10)))
+            self._handle(recs, dev)
+        except Exception as exc:
+            msg = str(exc)[:200]
+            st["ok"] = False
+            st["last_error"] = msg
+            with self._lock:
+                self.state["last_error"] = msg
+            self._error(msg, dev)
+            return False
+        st["ok"] = True
+        st["last_ok"] = int(time.time())
+        st["last_error"] = ""
+        return True
 
     def _loop(self):
         self.state["running"] = True
@@ -170,18 +278,30 @@ class Poller:
                 try:
                     if self.token is None or time.time() - self.token_at > REFRESH:
                         self._refresh_token()
-                    dev = self._resolve_device()
-                    recs = xiaomi.conversations(
-                        self.cfg.user_id, self.token, self.cfg.client_id,
-                        dev["mina_id"], dev["hardware"],
-                        int(self.cfg.get("poller", "limit", default=10)))
-                    self._handle(recs)
+                    devs = self._resolve_devices()
+                    self._sync_devices(devs)
+                    ok_n = 0
+                    for i, dev in enumerate(devs):
+                        if self._stop.is_set():
+                            break
+                        if self._poll_device(dev):
+                            ok_n += 1
+                        if i < len(devs) - 1:
+                            self._stop.wait(DEVICE_GAP)
+                    if not ok_n:
+                        # 一台都没成功：多半是 token 失效，抛出去让外层重置后重试
+                        raise xiaomi.XiaomiError(self.state["last_error"] or "所有音箱都拉取失败")
                     self.state["last_ok"] = int(time.time())
                     self.state["last_error"] = ""
+                    if ok_n == len(devs):
+                        # 全部正常才清「已提示过」的记号：
+                        # 一台长期坏、另一台正常时，坏的那台不该每轮都刷一条
+                        with self._lock:
+                            self._last_error_logged = None
                 except Exception as exc:
                     msg = str(exc)[:200]
                     self.state["last_error"] = msg
-                    self.log("出错：%s" % msg, "error")
+                    self._error(msg)
                     self.token = None            # 下轮重新换 token
                     time.sleep(min(30, 5 + len(msg) // 20))
                     continue
@@ -191,10 +311,10 @@ class Poller:
             self.state["running"] = False
             self.log("采集停止")
 
-    def _handle(self, recs):
+    def _handle(self, recs, dev=None):
         new = []
         for r in reversed(recs or []):
-            item = xiaomi.normalize(r)
+            item = xiaomi.normalize(r, dev)
             rid = item.get("rid")
             if not rid or rid in self._known:
                 continue
@@ -204,18 +324,22 @@ class Poller:
             self._known = set(list(self._known)[-MAX_KNOWN // 2:])
         cutoff = self._started - 10        # 10 秒容忍：启动瞬间刚说的话仍算新
         skipped = 0
+        st = self._device_state(dev) if dev else None
         for item in new:
             self.state["records"] += 1
+            if st is not None:
+                st["records"] += 1
             self.state["last_record"] = item
             self._write_jsonl(item)
             if self._epoch(item) < cutoff:
                 skipped += 1
                 continue
-            self.log("听到：%s → 小爱：%s"
-                     % (item["query"], (item["answer"] or "(无)")[:30]))
+            self.log("%s听到：%s → 小爱：%s"
+                     % (self._tag(dev), item["query"], (item["answer"] or "(无)")[:30]))
             self._push(item)
         if skipped:
-            self.log("首轮历史 %d 条：只入档不推送（避免重放旧口令）" % skipped)
+            self.log("%s首轮历史 %d 条：只入档不推送（避免重放旧口令）"
+                     % (self._tag(dev), skipped))
 
     @staticmethod
     def _epoch(item):
@@ -240,7 +364,20 @@ class Poller:
         wh = self.cfg.get("sinks", "webhook", default={}) or {}
         if not wh.get("enabled") or not wh.get("url"):
             return
-        self.push(item, wh)
+        try:
+            self.push(item, wh)
+        except Exception as exc:
+            # 下游挂了不该算「这台音箱出错」：记录已经入档，只是没推出去。
+            # 用 _error 去重，别每 1.5 秒刷一条一样的报错。
+            msg = str(exc)[:150]
+            with self._lock:
+                self.state["last_push_error"] = msg
+                now = time.time()
+                # 下游挂掉时每条记录都会失败，最多每分钟提示一次
+                quiet = now - self._push_err_at < 60
+                self._push_err_at = now
+            if not quiet:
+                self.log("webhook 推送失败：%s" % msg, "error")
 
     def push(self, item, wh=None):
         """推送一条到 webhook。抛异常给调用方（测试推送要用）。"""
@@ -253,9 +390,16 @@ class Poller:
         req.add_header("Content-Type", "application/json")
         urllib.request.urlopen(req, timeout=float(wh.get("timeout") or 8)).read()
         self.state["pushed"] += 1
+        with self._lock:
+            self.state["last_push_error"] = ""
+            self._push_err_at = 0
 
     def snapshot(self):
-        s = dict(self.state)
+        with self._lock:
+            s = dict(self.state)
+            # state 里只有 devices 是可变列表，拷一份再给接口层，
+            # 免得采集线程 append 的时候正好在遍历
+            s["devices"] = [dict(r) for r in self.state["devices"]]
         s["alive"] = self.alive
         # 已经叫停但线程还没退（可能正卡在 sleep 里）——前端据此把按钮先切过去
         s["stopping"] = self._stop.is_set() and self.alive

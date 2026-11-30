@@ -102,10 +102,12 @@
   <!-- 设备 -->
   <section id="tab-device" class="tab-panel">
     <div class="card wide">
-      <div class="label">选择要采集的音箱</div>
-      <p class="hint">只采集这一台音箱听到的对话。换音箱后需重新选择。</p>
+      <div class="label">要采集的音箱（可多选）</div>
+      <p class="hint">勾上的都会采集，每台各自轮询一轮。台数越多请求越密，
+        建议到「设置」把轮询间隔调大一些（比如两台 2 秒、三台 3 秒）。</p>
       <div class="row">
         <button class="ghost" id="btn-refresh-dev">刷新列表</button>
+        <span class="hint" id="dev-sum">—</span>
       </div>
       <ul class="dev-list" id="dev-list"><li class="empty">还没有加载</li></ul>
     </div>
@@ -118,7 +120,8 @@
       <div class="form">
         <label>轮询间隔（秒）
           <input type="number" id="cf-interval" min="1" max="60" step="0.5">
-          <span class="hint">越小越实时，但请求越频繁。默认 1.5，建议不低于 1</span>
+          <span class="hint">越小越实时，但请求越频繁。默认 1.5，建议不低于 1；
+            每台音箱每轮各拉一次，选了两三台就往上调一点</span>
         </label>
         <label>每次拉取条数
           <input type="number" id="cf-limit" min="1" max="50" step="1">

@@ -111,12 +111,28 @@ class QRSession:
 qr = QRSession()
 
 
+def _device_rows():
+    """配置里选中的音箱 + 运行状态，给状态页和设备页共用。"""
+    runtime = {r.get("miot_did"): r for r in poller.snapshot().get("devices") or []}
+    rows = []
+    for d in cfg.devices:
+        r = runtime.get(d["miot_did"]) or {}
+        rows.append({**d,
+                     "ok": r.get("ok"),
+                     "last_ok": r.get("last_ok", 0),
+                     "last_error": r.get("last_error", ""),
+                     "records": r.get("records", 0)})
+    return rows
+
+
 def api_status():
-    dev = cfg.get("device", default={}) or {}
+    devices = _device_rows()
     return {
         "logged_in": bool(cfg.user_id and cfg.pass_token),
         "user_id": cfg.user_id,
-        "device": dev,
+        "devices": devices,
+        # 0.3.x 的字段，留着不碍事；新前端只读 devices
+        "device": devices[0] if devices else {},
         "poller": poller.snapshot(),
         "config": cfg.masked(),
         "qr": qr.snapshot(),
@@ -141,13 +157,22 @@ def api_devices():
     if poller.token is None:
         poller._refresh_token()
     rows = xiaomi.device_list(cfg.user_id, poller.token, cfg.client_id)
+    chosen = {d["miot_did"]: d for d in cfg.devices}
+    runtime = {r.get("miot_did"): r for r in poller.snapshot().get("devices") or []}
     out = []
     for d in rows:
-        out.append({"miot_did": str(d.get("miotDID") or ""),
+        did = str(d.get("miotDID") or "")
+        cur = chosen.get(did)
+        rt = runtime.get(did) or {}
+        out.append({"miot_did": did,
                     "mina_id": d.get("deviceID") or "",
                     "hardware": d.get("hardware") or "",
                     "name": d.get("name") or "",
-                    "online": d.get("isOnline")})
+                    "online": d.get("isOnline"),
+                    "selected": cur is not None,
+                    "ok": rt.get("ok"),
+                    "records": rt.get("records", 0),
+                    "last_error": rt.get("last_error", "")})
     return {"devices": out}
 
 
@@ -263,12 +288,27 @@ class Handler(BaseHTTPRequestHandler):
                 poller.stop()
                 poller.log("已退出登录")
                 return self._send(200, {"ok": True})
+            if p == "/api/devices":
+                rows = body.get("devices")
+                if not isinstance(rows, list):
+                    return self._send(400, {"error": "devices 需要是列表"})
+                # 已经解析到的 mina_id / hardware 要留着，别因为重选一次就重新解析
+                old = {d["miot_did"]: d for d in cfg.devices}
+                merged = []
+                for row in rows:
+                    did = str((row or {}).get("miot_did") or "")
+                    if not did:
+                        continue
+                    merged.append({**old.get(did, {}), **(row or {})})
+                saved = cfg.set_devices(merged)
+                poller.log("已选择 %d 台音箱" % len(saved))
+                return self._send(200, {"ok": True, "devices": saved})
             if p == "/api/device":
+                # 0.3.x 的单选接口，留着让旧脚本还能用；新前端走 /api/devices
                 did = str(body.get("miot_did") or "")
                 if not did:
                     return self._send(400, {"error": "缺少 miot_did"})
-                cfg.patch({"device": {"miot_did": did, "mina_id": "",
-                                      "hardware": "", "name": body.get("name") or ""}})
+                cfg.set_devices([{"miot_did": did, "name": body.get("name") or ""}])
                 return self._send(200, {"ok": True})
             if p == "/api/config":
                 patch = {}
@@ -319,6 +359,10 @@ class Handler(BaseHTTPRequestHandler):
                 sample = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"),
                           "query": q, "answer": body.get("answer", "来自 EchoRosetta"),
                           "rid": "test-%.0f" % time.time()}
+                devs = cfg.devices
+                if devs:      # 带上音箱信息，顺便能测 HA 侧的匹配
+                    sample["device"] = {k: devs[0][k] for k in
+                                        ("name", "miot_did", "mina_id", "hardware")}
                 try:
                     poller.push(sample, body.get("webhook") or None)
                 except Exception as exc:

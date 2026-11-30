@@ -184,8 +184,12 @@ def conversations(user_id, service_token, client_id, mina_device_id,
     return inner.get("records") or []
 
 
-def normalize(rec):
-    """把一条原始记录压成 {t, query, answer, rid}。"""
+def normalize(rec, device=None):
+    """把一条原始记录压成 {t, query, answer, rid, device}。
+
+    device 只有多音箱采集时才有值：下游靠它判断这句话是哪台音箱听到的
+    （决定在哪台音箱上打断、补句）。
+    """
     answer = ""
     for a in (rec.get("answers") or []):
         text = (a.get("tts") or {}).get("text")
@@ -193,9 +197,17 @@ def normalize(rec):
             answer = text
             break
     ts = (rec.get("time") or 0) / 1000
-    return {
+    item = {
         "t": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts)) if ts else "",
         "query": (rec.get("query") or "").strip(),
         "answer": answer,
         "rid": rec.get("requestId") or "",
     }
+    if device:
+        item["device"] = {
+            "name": device.get("name") or "",
+            "miot_did": str(device.get("miot_did") or ""),
+            "mina_id": device.get("mina_id") or "",
+            "hardware": device.get("hardware") or "",
+        }
+    return item

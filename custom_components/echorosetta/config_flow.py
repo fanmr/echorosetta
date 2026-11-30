@@ -7,9 +7,10 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFY,
-    CONF_SPEAKER, CONF_VERIFY, CONF_WEBHOOK_ID, CONF_WEBHOOK_URL,
-    DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
+    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFIES,
+    CONF_NOTIFY, CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, CONF_WEBHOOK_ID,
+    CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
+    entity_list,
 )
 from .control import MI_PLATFORMS
 
@@ -71,10 +72,14 @@ def _base_schema(cur=None):
                      default=cur.get(CONF_ENTITIES) or []):
             selector.EntitySelector(selector.EntitySelectorConfig(
                 multiple=True, domain=SUPPORTED_DOMAINS)),
-        vol.Optional(CONF_SPEAKER, default=cur.get(CONF_SPEAKER) or vol.UNDEFINED):
-            selector.EntitySelector(selector.EntitySelectorConfig(domain="media_player")),
-        vol.Optional(CONF_NOTIFY, default=cur.get(CONF_NOTIFY) or vol.UNDEFINED):
-            selector.EntitySelector(selector.EntitySelectorConfig(domain="notify")),
+        vol.Optional(CONF_SPEAKERS,
+                     default=entity_list(cur, CONF_SPEAKERS, CONF_SPEAKER) or vol.UNDEFINED):
+            selector.EntitySelector(selector.EntitySelectorConfig(
+                multiple=True, domain="media_player")),
+        vol.Optional(CONF_NOTIFIES,
+                     default=entity_list(cur, CONF_NOTIFIES, CONF_NOTIFY) or vol.UNDEFINED):
+            selector.EntitySelector(selector.EntitySelectorConfig(
+                multiple=True, domain="notify")),
         vol.Optional(CONF_VERIFY,
                      default=cur.get(CONF_VERIFY, DEFAULT_VERIFY)):
             selector.NumberSelector(selector.NumberSelectorConfig(

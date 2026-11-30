@@ -4,7 +4,9 @@ DOMAIN = "echorosetta"
 
 CONF_ENTITIES = "entities"
 CONF_MI_ENTITIES = "mi_entities"
-CONF_SPEAKER = "speaker"
+CONF_SPEAKERS = "speakers"             # 用于打断的音箱（可多选）
+CONF_NOTIFIES = "notifies"             # 用于补句的播报实体（可多选）
+CONF_SPEAKER = "speaker"               # 0.3.x 的单选字段，只读不写，升级后自动沿用
 CONF_NOTIFY = "notify"
 CONF_VERIFY = "verify_delay"
 CONF_ENABLED = "enabled"
@@ -23,3 +25,20 @@ SUPPORTED_DOMAINS = [
     "light", "switch", "climate", "fan", "vacuum", "cover",
     "media_player", "water_heater", "humidifier", "lock", "input_boolean",
 ]
+
+
+def entity_list(opts, key, legacy):
+    """取多选实体列表，兼容 0.3.x 的单值（字符串）。
+
+    只有「新字段完全不存在」时才回落到老字段：用户要是把多选清空了
+    （存成 `[]`），不该又被 0.3.x 留下的那个值顶回来。
+    """
+    opts = opts or {}
+    val = opts.get(key)
+    if val is None:
+        val = opts.get(legacy)
+    if not val:
+        return []
+    if isinstance(val, str):
+        return [val]
+    return [str(v) for v in val if v]

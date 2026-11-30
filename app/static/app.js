@@ -67,9 +67,24 @@ async function refreshStatus() {
   $('st-user').textContent = s.logged_in ? ('已登录 ' + s.user_id) : '未登录';
   $('st-token').textContent = p.token_age == null ? '' :
     ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
-  const d = s.device || {};
-  $('st-device').textContent = d.name || d.miot_did || '未选择';
-  $('st-hw').textContent = d.hardware ? (d.hardware + (d.mina_id ? '' : '（未解析）')) : '';
+  const devs = s.devices || [];
+  if (!devs.length) {
+    $('st-device').textContent = '未选择';
+    $('st-hw').textContent = '';
+  } else if (devs.length === 1) {
+    $('st-device').textContent = devs[0].name || devs[0].miot_did;
+    $('st-hw').textContent = devs[0].hardware
+      ? (devs[0].hardware + (devs[0].mina_id ? '' : '（未解析）')) : '';
+  } else {
+    $('st-device').textContent = devs.length + ' 台';
+    $('st-hw').textContent = devs.map((d) => d.name || d.miot_did).join(' · ');
+  }
+  // 单台出错时把音箱名带上，否则「出错：…」看不出是哪个房间
+  const bad = devs.filter((d) => d.last_error);
+  const err = bad.length ? ((bad[0].name || bad[0].miot_did) + '：' + bad[0].last_error)
+    : (p.last_error || '');
+  $('st-detail').textContent = err ? ('错误：' + err)
+    : (p.last_push_error ? ('推送失败：' + p.last_push_error) : (running ? '正常' : ''));
   $('st-count').textContent = (p.records || 0) + ' / ' + (p.pushed || 0);
   $('st-lastok').textContent = p.last_ok ? ('最后成功 ' + new Date(p.last_ok * 1000).toLocaleTimeString()) : '';
   $('st-last').textContent = p.last_record ? JSON.stringify(p.last_record, null, 2) : '—';
@@ -175,29 +190,86 @@ $('btn-logout').onclick = async () => {
 };
 
 /* ---------- 设备 ---------- */
+// 列表缓存：勾选时本地先改、再整体提交，不必每点一下就重拉一次小米接口
+let devCache = [];
+
 async function loadDevices() {
   const ul = $('dev-list');
   ul.innerHTML = '<li class="empty">加载中…</li>';
   try {
     const r = await api('/api/devices');
-    if (!r.devices.length) { ul.innerHTML = '<li class="empty">没有找到音箱</li>'; return; }
-    const cur = (await api('/api/status')).device || {};
-    ul.innerHTML = '';
-    r.devices.forEach((d) => {
-      const li = document.createElement('li');
-      li.className = 'dev' + (String(d.miot_did) === String(cur.miot_did) ? ' sel' : '');
-      li.innerHTML = '<div class="dev-name">' + (d.name || d.miot_did) + '</div>' +
-        '<div class="dev-meta">' + d.hardware + ' · ' + d.miot_did +
-        (d.online === false ? ' · 离线' : '') + '</div>';
-      li.onclick = async () => {
-        await post('/api/device', { miot_did: d.miot_did, name: d.name });
-        loadDevices();
-      };
-      ul.appendChild(li);
-    });
+    devCache = r.devices || [];
+    if (!devCache.length) { ul.innerHTML = '<li class="empty">没有找到音箱</li>'; return; }
+    renderDevices();
   } catch (e) {
     ul.innerHTML = '<li class="empty">' + e.message + '</li>';
   }
+}
+
+function renderDevices() {
+  const ul = $('dev-list');
+  const chosen = devCache.filter((d) => d.selected);
+  $('dev-sum').textContent = chosen.length
+    ? '已选 ' + chosen.length + ' 台'
+    : '还没选，采集不会启动';
+  ul.innerHTML = '';
+  devCache.forEach((d) => {
+    const li = document.createElement('li');
+    li.className = 'dev' + (d.selected ? ' sel' : '');
+
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = !!d.selected;
+    box.setAttribute('aria-label', d.name || d.miot_did);
+
+    const body = document.createElement('div');
+    body.className = 'dev-body';
+    const name = document.createElement('div');
+    name.className = 'dev-name';
+    name.textContent = d.name || d.miot_did;      // 用 textContent：设备名可能带特殊字符
+    const meta = document.createElement('div');
+    meta.className = 'dev-meta';
+    meta.textContent = [d.hardware, d.miot_did, d.online === false ? '离线' : '']
+      .filter(Boolean).join(' · ');
+    body.append(name, meta);
+
+    const side = document.createElement('div');
+    side.className = 'dev-side';
+    if (!d.selected) {
+      side.textContent = '未选';
+    } else if (d.last_error) {
+      side.textContent = '出错';
+      side.title = d.last_error;
+      side.classList.add('bad');
+    } else {
+      side.textContent = (d.ok ? '正常' : '等待') + ' · ' + (d.records || 0) + ' 条';
+    }
+
+    li.append(box, body, side);
+    li.onclick = (ev) => {
+      if (ev.target === box) return;      // 勾选框自己会触发 change
+      box.checked = !box.checked;
+      toggleDevice(d, box.checked);
+    };
+    box.onchange = () => toggleDevice(d, box.checked);
+    ul.appendChild(li);
+  });
+}
+
+async function toggleDevice(d, on) {
+  d.selected = on;
+  renderDevices();      // 先给反馈，失败再退回去
+  try {
+    await post('/api/devices', {
+      devices: devCache.filter((x) => x.selected)
+        .map((x) => ({ miot_did: x.miot_did, name: x.name })),
+    });
+  } catch (e) {
+    d.selected = !on;
+    renderDevices();
+    alert('保存失败：' + e.message);
+  }
+  refreshStatus();
 }
 $('btn-refresh-dev').onclick = loadDevices;
 

@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 
 import voluptuous as vol
@@ -13,8 +14,9 @@ from homeassistant.helpers import config_validation as cv
 
 from . import control
 from .const import (
-    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFY,
-    CONF_SPEAKER, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
+    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFIES,
+    CONF_NOTIFY, CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
+    entity_list,
 )
 
 # 二次确认：这些词算「同意执行」
@@ -28,6 +30,52 @@ _LOGGER = logging.getLogger(__name__)
 SERVICE_SIMULATE = "simulate"
 
 SIMULATE_SCHEMA = vol.Schema({vol.Required("query"): cv.string})
+
+# 实体名里常带的尾巴：「客厅音箱 播报」「… Play Text」
+_NAME_NOISE = ("playtext", "texttospeech", "tts", "语音播报", "播报", "语音")
+
+
+def _norm_name(value):
+    s = re.sub(r"[\s\-_·:：()（）\[\]【】/]+", "", str(value or "")).lower()
+    for noise in _NAME_NOISE:
+        if s.endswith(noise) and len(s) > len(noise):
+            s = s[: -len(noise)]
+    return s
+
+
+def _pick_entity(hass, entity_ids, device_name):
+    """从多选里挑出「听到这句话的那台音箱」对应的实体。
+
+    单台直接用（和 0.3.x 行为一致）；多台按名字匹配 —— 米家里的设备名
+    通常与 HA 实体名一致。匹配不上返回 None：宁可不打断、不补句，
+    也别在别的房间突然说话。
+    """
+    ids = [e for e in (entity_ids or []) if e]
+    if not ids:
+        return None
+    if len(ids) == 1:
+        return ids[0]
+    want = _norm_name(device_name)
+    if not want:
+        return None
+    exact, part = [], []
+    for eid in ids:
+        state = hass.states.get(eid)
+        raw = (state.attributes.get("friendly_name") if state else "") or eid.split(".", 1)[-1]
+        got = _norm_name(raw)
+        if not got:
+            continue
+        if got == want:
+            exact.append(eid)
+        elif want in got or got in want:
+            part.append((len(got), eid))
+    if len(exact) == 1:
+        return exact[0]
+    if part:
+        part.sort(reverse=True)
+        return part[0][1]
+    _LOGGER.debug("没有与音箱「%s」同名的实体，跳过打断/补句", device_name)
+    return None
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -88,8 +136,13 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     if not query:
         return
 
+    # 多音箱：采集器会带上 device（哪台听到的），用来选对打断/补句的那台
+    dev = payload.get("device") if isinstance(payload.get("device"), dict) else {}
+    device_name = str(dev.get("name") or "")
+
     hass.bus.async_fire("echorosetta_heard", {
         "query": query, "answer": payload.get("answer", ""), "rid": payload.get("rid", ""),
+        "device": dev,
     })
 
     if not opts.get(CONF_ENABLED, True):
@@ -97,14 +150,21 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
 
+    # 同一台音箱的 rid 才算重复：不同房间各自听到的是两条独立的事件
+    rid = (payload.get("rid") or "").strip()
+    seen_key = rid
+    if rid:
+        did = str(dev.get("miot_did") or dev.get("mina_id") or "")
+        if did:
+            seen_key = did + ":" + rid
+
     # ② 去重：同一句只处理一次
     # 两个来源：① 小米云常把一句记两条（rid 不同、相隔 1~2 秒）；
     #           ② 同时跑着多个采集器（本地调试实例 + Docker 容器）会各推一遍。
     # 不去重的后果实测过：说一遍「打开北卧空调」，音箱把「好的，开了」说两遍。
     now = time.time()
-    rid = (payload.get("rid") or "").strip()
     seen = info.get("seen_rids") or {}
-    if rid and rid in seen and now - seen[rid] <= RID_TTL:
+    if seen_key and seen_key in seen and now - seen[seen_key] <= RID_TTL:
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "reason": "duplicate_rid"})
         return
@@ -114,18 +174,21 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
             "query": query, "reason": "duplicate"})
         return
     info["last_query"] = (query, now)
-    if rid:
-        seen[rid] = now
+    if seen_key:
+        seen[seen_key] = now
         if len(seen) > 50:      # 顺手清掉过期的，避免无限增长
             seen = {k: v for k, v in seen.items() if now - v <= RID_TTL}
         info["seen_rids"] = seen
+
+    speaker = _pick_entity(hass, entity_list(opts, CONF_SPEAKERS, CONF_SPEAKER), device_name)
+    notify = _pick_entity(hass, entity_list(opts, CONF_NOTIFIES, CONF_NOTIFY), device_name)
 
     # ① 上一条是「要不要启动 X」，这句可能是答复
     pend = info.get("pending")
     if pend:
         if query in CONFIRM_WORDS and time.time() - pend["ts"] <= CONFIRM_TTL:
             info["pending"] = None
-            await _run_confirmed(hass, opts, pend["entity_id"])
+            await _run_confirmed(hass, opts, pend)
             return
         # 说了别的 → 作废，继续走正常流程
         info["pending"] = None
@@ -169,14 +232,16 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
     if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
-        info["pending"] = {"entity_id": entity_id, "ts": time.time()}
+        info["pending"] = {"entity_id": entity_id, "ts": time.time(),
+                           "speaker": speaker, "notify": notify}
         name = (state.attributes.get("friendly_name") or entity_id)
-        await _hush_and_say(hass, opts, "确定要启动%s吗，回一句好的" % name)
+        await _hush_and_say(hass, speaker, notify, "确定要启动%s吗，回一句好的" % name)
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "need_confirm"})
         return
 
-    await _hush_and_say(hass, opts, control.confirm_text(domain, verb, value, state))
+    await _hush_and_say(hass, speaker, notify,
+                        control.confirm_text(domain, verb, value, state))
 
     attrs = state.attributes
     before = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
@@ -221,9 +286,12 @@ async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, del
                         entity_id, service, delay)
 
 
-async def _hush_and_say(hass: HomeAssistant, opts: dict, text: str) -> None:
-    """打断音箱正在说的话，再补一句。失败不影响主流程。"""
-    speaker = opts.get(CONF_SPEAKER)
+async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str) -> None:
+    """打断音箱正在说的话，再补一句。失败不影响主流程。
+
+    speaker / notify 由 _pick_entity 按「哪台音箱听到的」选出来，
+    可能为空（多台但名字对不上）——那时就只执行、不吭声。
+    """
     if speaker and not str(speaker).startswith("notify."):
         try:
             await hass.services.async_call(
@@ -231,7 +299,6 @@ async def _hush_and_say(hass: HomeAssistant, opts: dict, text: str) -> None:
             await asyncio.sleep(0.2)
         except Exception as exc:
             _LOGGER.debug("暂停音箱失败: %s", exc)
-    notify = opts.get(CONF_NOTIFY)
     if notify and text:
         try:
             await hass.services.async_call(
@@ -261,9 +328,13 @@ def _sibling_power(hass, entity_id, candidates):
     return None
 
 
-async def _run_confirmed(hass: HomeAssistant, opts: dict, entity_id: str) -> None:
-    """确认后真正执行：先开同设备电源（如果有），再按启停。"""
-    await _hush_and_say(hass, opts, "好的，开始")
+async def _run_confirmed(hass: HomeAssistant, opts: dict, pend: dict) -> None:
+    """确认后真正执行：先开同设备电源（如果有），再按启停。
+
+    打断/补句沿用「当初问这句的那台音箱」，别因为 60 秒内换了房间就改到别处说。
+    """
+    entity_id = pend["entity_id"]
+    await _hush_and_say(hass, pend.get("speaker"), pend.get("notify"), "好的，开始")
     pwr = _sibling_power(hass, entity_id, opts.get(CONF_ENTITIES) or [])
     try:
         if pwr:
