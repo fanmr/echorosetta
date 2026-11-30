@@ -1,0 +1,348 @@
+"""HTTP 服务：静态页面 + JSON API（标准库，无第三方依赖）。"""
+
+import ipaddress
+import json
+import os
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from . import __version__, updater, xiaomi
+from .config import Config, DATA_DIR
+from .poller import Poller
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+PORT = int(os.environ.get("PORT") or 8080)
+
+MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+        ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+        ".png": "image/png", ".ico": "image/x-icon"}
+
+cfg = Config()
+poller = Poller(cfg)
+
+
+class QRSession:
+    """一次扫码登录会话（后台线程长轮询）。"""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.state = "idle"       # idle|waiting|done|expired|error
+        self.qr = ""
+        self.message = ""
+        self.client_id = ""
+        self.expires_at = 0
+        self.user_id = ""
+        self._png = b""
+        self._thread = None
+
+    def png(self):
+        with self.lock:
+            if self._png:
+                return self._png
+            url, cid = self.qr, self.client_id
+        if not url:
+            return b""
+        data = xiaomi.qr_image(url, cid)     # 二维码由小米生成，这里只做转交
+        with self.lock:
+            self._png = data
+        return data
+
+    def start(self):
+        with self.lock:
+            if self.state == "waiting" and self.expires_at > time.time():
+                return {"qr": self.qr, "expires_in": int(self.expires_at - time.time())}
+            self.client_id = xiaomi.new_client_id()
+            info = xiaomi.qr_start(self.client_id)
+            self.qr = info["qr"]
+            self._png = b""
+            self.expires_at = info["expires_at"]
+            self.state = "waiting"
+            self.message = ""
+            self.user_id = ""
+        self._thread = threading.Thread(target=self._loop, args=(info["lp"], self.client_id),
+                                        daemon=True, name="qr")
+        self._thread.start()
+        return {"qr": self.qr, "expires_in": info["timeout"]}
+
+    def _loop(self, lp, client_id):
+        poller.log("开始等待扫码")
+        while time.time() < self.expires_at:
+            try:
+                st, data = xiaomi.qr_poll(lp, client_id, wait=25)
+            except Exception as exc:
+                with self.lock:
+                    self.state = "error"
+                    self.message = str(exc)[:160]
+                poller.log("扫码轮询出错：%s" % exc, "error")
+                return
+            if st == "done" and data:
+                try:
+                    out = xiaomi.finish_qr(data, client_id)
+                    cfg.set_user(out["user_id"], out["pass_token"], client_id)
+                    with self.lock:
+                        self.state = "done"
+                        self.user_id = out["user_id"]
+                    poller.log("扫码登录成功，账号 %s" % out["user_id"])
+                    poller.token = None
+                except Exception as exc:
+                    with self.lock:
+                        self.state = "error"
+                        self.message = str(exc)[:160]
+                    poller.log("登录收尾失败：%s" % exc, "error")
+                return
+            if data and data.get("error"):
+                with self.lock:
+                    self.message = data["error"]
+        with self.lock:
+            if self.state == "waiting":
+                self.state = "expired"
+                self.message = "二维码已过期，请刷新"
+        poller.log("二维码过期", "warn")
+
+    def snapshot(self):
+        with self.lock:
+            return {"state": self.state, "message": self.message,
+                    "expires_in": max(0, int(self.expires_at - time.time())),
+                    "user_id": self.user_id}
+
+
+qr = QRSession()
+
+
+def api_status():
+    dev = cfg.get("device", default={}) or {}
+    return {
+        "logged_in": bool(cfg.user_id and cfg.pass_token),
+        "user_id": cfg.user_id,
+        "device": dev,
+        "poller": poller.snapshot(),
+        "config": cfg.masked(),
+        "qr": qr.snapshot(),
+        "data_dir": DATA_DIR,
+    }
+
+
+def api_version():
+    return {
+        "version": updater.current(),
+        "app_root": updater.APP_ROOT,
+        "data_dir": DATA_DIR,
+        "docker": updater.in_docker(),
+        "update_repo": updater.REPO,
+        "last": updater.last_update(),
+    }
+
+
+def api_devices():
+    if not (cfg.user_id and cfg.pass_token):
+        raise ValueError("还没登录")
+    if poller.token is None:
+        poller._refresh_token()
+    rows = xiaomi.device_list(cfg.user_id, poller.token, cfg.client_id)
+    out = []
+    for d in rows:
+        out.append({"miot_did": str(d.get("miotDID") or ""),
+                    "mina_id": d.get("deviceID") or "",
+                    "hardware": d.get("hardware") or "",
+                    "name": d.get("name") or "",
+                    "online": d.get("isOnline")})
+    return {"devices": out}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "EchoRosetta/" + __version__
+
+    # ---------- 工具 ----------
+    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        elif isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except Exception:
+            pass
+
+    def _json_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode("utf-8"))
+        except Exception:
+            return {}
+
+    def log_message(self, fmt, *args):   # 静音默认访问日志
+        return
+
+    def _from_lan(self):
+        """升级会替换程序代码，只允许内网/本机发起，避免页面被暴露后被人利用。"""
+        try:
+            ip = ipaddress.ip_address(self.client_address[0])
+        except Exception:
+            return False
+        return ip.is_private or ip.is_loopback
+
+    # ---------- 静态 ----------
+    def _static(self, path):
+        if path in ("/", ""):
+            name = "index.html"
+        else:
+            name = path.lstrip("/")
+            if name.startswith("static/"):
+                name = name[len("static/"):]
+        full = os.path.normpath(os.path.join(STATIC, name))
+        if not full.startswith(STATIC) or not os.path.isfile(full):
+            return self._send(404, {"error": "not found"})
+        ext = os.path.splitext(full)[1].lower()
+        with open(full, "rb") as f:
+            self._send(200, f.read(), MIME.get(ext, "application/octet-stream"))
+
+    # ---------- 路由 ----------
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        p = u.path
+        try:
+            if p == "/healthz":
+                return self._send(200, {"ok": True})
+            if p.startswith("/api/"):
+                return self._api_get(p, urllib.parse.parse_qs(u.query))
+            return self._static(p)
+        except Exception as exc:
+            return self._send(500, {"error": str(exc)})
+
+    def _api_get(self, p, q):
+        if p == "/api/status":
+            return self._send(200, api_status())
+        if p == "/api/version":
+            return self._send(200, api_version())
+        if p == "/api/devices":
+            return self._send(200, api_devices())
+        if p == "/api/login/qr.png":
+            try:
+                img = qr.png()
+            except Exception as exc:
+                return self._send(500, {"error": str(exc)})
+            if not img:
+                return self._send(404, {"error": "还没有二维码，请先生成"})
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(img)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            try:
+                self.wfile.write(img)
+            except Exception:
+                pass
+            return None
+        if p == "/api/logs":
+            n = int((q.get("n") or ["80"])[0])
+            return self._send(200, {"logs": poller.tail(n)})
+        if p == "/api/config":
+            return self._send(200, cfg.masked())
+        if p == "/healthz":
+            return self._send(200, {"ok": True})
+        return self._send(404, {"error": "未知接口"})
+
+    def do_POST(self):
+        u = urllib.parse.urlparse(self.path)
+        p = u.path
+        body = self._json_body()
+        try:
+            if p == "/api/login/qr":
+                return self._send(200, qr.start())
+            if p == "/api/logout":
+                cfg.clear_user()
+                poller.stop()
+                poller.log("已退出登录")
+                return self._send(200, {"ok": True})
+            if p == "/api/device":
+                did = str(body.get("miot_did") or "")
+                if not did:
+                    return self._send(400, {"error": "缺少 miot_did"})
+                cfg.patch({"device": {"miot_did": did, "mina_id": "",
+                                      "hardware": "", "name": body.get("name") or ""}})
+                return self._send(200, {"ok": True})
+            if p == "/api/config":
+                patch = {}
+                if "poller" in body:
+                    pl = body["poller"] or {}
+                    patch["poller"] = {}
+                    if "interval" in pl:
+                        patch["poller"]["interval"] = max(1.0, float(pl["interval"]))
+                    if "limit" in pl:
+                        patch["poller"]["limit"] = max(1, min(50, int(pl["limit"])))
+                if "sinks" in body:
+                    patch["sinks"] = body["sinks"]
+                cfg.patch(patch)
+                return self._send(200, cfg.masked())
+            if p == "/api/poller":
+                action = body.get("action")
+                if action == "start":
+                    cfg.patch({"poller": {"running": True}})
+                    poller.start()
+                elif action == "stop":
+                    cfg.patch({"poller": {"running": False}})
+                    poller.stop()
+                return self._send(200, poller.snapshot())
+            if p == "/api/update/check":
+                return self._send(200, updater.check())
+            if p == "/api/update/apply":
+                if not self._from_lan():
+                    return self._send(403, {"error": "只允许从内网升级"})
+                m = {"version": body.get("version") or "",
+                     "url": body.get("url") or "",
+                     "sha256": body.get("sha256") or "",
+                     "sha_file": body.get("sha_file") or "",
+                     "source": body.get("source") or ""}
+                if not m["url"]:
+                    raise ValueError("缺少下载地址，请先点「检查更新」")
+                info = updater.apply(m)
+                poller.log("已升级 %s → %s，重启中" % (info["from"], info["to"]))
+                return self._send(200, dict(ok=True, restart=updater.restart(), **info))
+            if p == "/api/update/rollback":
+                if not self._from_lan():
+                    return self._send(403, {"error": "只允许从内网升级"})
+                info = updater.rollback()
+                poller.log("已回滚到 %s，重启中" % info["to"])
+                return self._send(200, dict(ok=True, restart=updater.restart(), **info))
+            if p == "/api/test-push":
+                # query 可自定义：既能测连通，也能真跑一遍下游逻辑
+                q = (body.get("query") or "测试推送").strip()
+                sample = {"t": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                          "query": q, "answer": body.get("answer", "来自 EchoRosetta"),
+                          "rid": "test-%.0f" % time.time()}
+                try:
+                    poller.push(sample, body.get("webhook") or None)
+                except Exception as exc:
+                    return self._send(400, {"error": str(exc)})
+                return self._send(200, {"ok": True})
+            return self._send(404, {"error": "未知接口"})
+        except Exception as exc:
+            return self._send(500, {"error": str(exc)})
+
+    # 设备列表要等 token，给前端一个同步端点
+    def do_PUT(self):
+        return self._send(405, {"error": "method not allowed"})
+
+
+def main():
+    poller.log("EchoRosetta %s 启动，数据目录 %s" % (__version__, DATA_DIR))
+    if cfg.get("user", "client_id"):
+        poller.log("检测到已登录账号 %s" % cfg.user_id)
+    if cfg.get("poller", "running", default=True):
+        poller.start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("listening on :%d" % PORT, flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

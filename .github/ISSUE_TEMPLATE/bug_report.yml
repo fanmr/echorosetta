@@ -1,0 +1,67 @@
+name: Bug 报告
+description: 采集器或 HA 集成出了问题
+title: "[Bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提之前先看一眼 [常见问题](https://github.com/fanmr/echorosetta#常见问题) 和 issue 列表。
+        **贴日志前请把 token、webhook id、账号 id 打码。**
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: 出问题的是哪部分
+      options:
+        - 采集器（网页 / Docker）
+        - 扫码登录
+        - 对话采集或输出
+        - Home Assistant 集成
+        - HACS 安装 / 更新
+        - 升级 / 回滚
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 采集器看「关于」页；HA 集成看「设置 → 设备与服务 → EchoRosetta」页面顶部
+      placeholder: "0.3.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 你预期是什么，实际发生了什么
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开「设置」
+        2. 勾选 Webhook
+        3. 点「发送测试」
+        4. 看到 XXX
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: "`docker logs echorosetta --tail 100`，或 HA 的 home-assistant.log 相关片段"
+      render: shell
+
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: "系统与版本 / 架构 / Docker 版本；HA 版本"

@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="EchoRosetta">
+  <title>EchoRosetta</title>
+  <desc>小尺寸版：只有一个加粗的 R，笔画 58、撑满画面，保证 16px 下仍看得清；右侧回声在这个尺寸会糊成污点，故不画。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1B2A46"/><stop offset="0.6" stop-color="#111A2C"/>
+      <stop offset="1" stop-color="#080D18"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.24" cy="0.14" r="0.8">
+      <stop offset="0" stop-color="#7DD3FC" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#7DD3FC" stop-opacity="0"/>
+    </radialGradient>
+    <!-- 渐变必须 userSpaceOnUse：纯竖直/水平线段的包围盒为零，按默认坐标系会整条不画 -->
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="110" y1="100" x2="400" y2="420">
+      <stop offset="0" stop-color="#38BDF8"/><stop offset="0.5" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="104" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="104" fill="url(#halo)"/>
+
+  <!-- 加粗的 R 撑满画面：墨迹 125,91 → 371,425，中心 248,258 -->
+  <g transform="translate(256 256) scale(1.2096) translate(-248 -258)"
+     fill="none" stroke="url(#ink)" stroke-width="58" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M154 120 V 396"/>
+    <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+    <path d="M254 322 L 342 396"/>
+  </g>
+</svg>

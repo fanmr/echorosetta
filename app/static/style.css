@@ -1,0 +1,234 @@
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --line: #e3e6ea;
+  --text: #1f2329;
+  --muted: #8a9099;
+  --brand: #2f6fed;
+  --ok: #22a06b;
+  --warn: #d98324;
+  --bad: #d94a4a;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "Courier New", monospace;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  /* 灰色渐变：固定附着，长页面（日志）滚动时不会把渐变拉花。
+     色差要压到肉眼一眼能看出来，否则和纯色底没区别。 */
+  background-image:
+    radial-gradient(1200px 620px at 12% -10%, rgba(255,255,255,.95), rgba(255,255,255,0) 62%),
+    linear-gradient(168deg, #f8fafc 0%, #e8edf4 22%, #d2dbe6 56%, #b6c2d2 100%);
+  background-repeat: no-repeat;
+  background-attachment: fixed;
+  min-height: 100vh;
+  color: var(--text);
+  font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+        "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+}
+
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 24px;
+  background: rgba(255,255,255,.88);
+  -webkit-backdrop-filter: saturate(1.4) blur(10px);
+  backdrop-filter: saturate(1.4) blur(10px);
+  border-bottom: 1px solid var(--line);
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  flex-wrap: wrap;
+}
+
+.brand { display: flex; align-items: center; gap: 10px; }
+.brand .logo { display: block; width: 36px; height: 36px; border-radius: 9px; flex: none; }
+.brand .dot { margin-left: 2px; }
+.brand strong { font-size: 16px; letter-spacing: .2px; }
+.brand .sub { color: var(--muted); font-size: 12px; }
+
+.dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(34,160,107,.15); }
+.dot.idle { background: var(--warn); }
+.dot.bad { background: var(--bad); }
+
+nav { display: flex; gap: 6px; flex-wrap: wrap; }
+.tab {
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  padding: 7px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 14px;
+}
+.tab:hover { background: #eef1f5; color: var(--text); }
+.tab.active { background: #e8efff; color: var(--brand); font-weight: 600; }
+
+main { max-width: 1040px; margin: 0 auto; padding: 22px 20px 60px; }
+.tab-panel { display: none; }
+.tab-panel.active { display: block; }
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px;
+  margin-bottom: 14px;
+}
+
+.card {
+  background: rgba(255,255,255,.93);
+  border: 1px solid rgba(16,24,40,.07);
+  border-radius: 12px;
+  padding: 16px 18px;
+  box-shadow: 0 1px 2px rgba(16,24,40,.04), 0 10px 24px -16px rgba(16,24,40,.22);
+}
+.card.wide { margin-bottom: 14px; }
+
+.label { color: var(--muted); font-size: 12px; letter-spacing: .4px; text-transform: uppercase; }
+.value { font-size: 20px; font-weight: 600; margin-top: 6px; word-break: break-all; }
+.hint { color: var(--muted); font-size: 12px; margin-top: 4px; }
+.hint b { color: var(--text); }
+
+.row { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+.row.between { justify-content: space-between; }
+
+/* 用 hidden 属性控制显示时，别被下面的 display 规则盖掉 */
+[hidden] { display: none !important; }
+
+button {
+  border-radius: 9px;
+  padding: 9px 16px;
+  font-size: 14px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: .15s;
+}
+button.primary { background: var(--brand); color: #fff; }
+button.primary:hover { background: #255fe0; }
+button.ghost { background: #fff; border-color: var(--line); color: var(--text); }
+button.ghost:hover { border-color: #c9d2de; }
+button.small { padding: 6px 10px; font-size: 13px; }
+
+/* 不可用的按钮（比如采集中时的「启动」）：灰掉且不响应 hover */
+button.primary:disabled, button.primary:disabled:hover,
+button.ghost:disabled, button.ghost:disabled:hover {
+  background: var(--line);
+  border-color: var(--line);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.mono { font-family: var(--mono); font-size: 12.5px; }
+
+pre {
+  background: #fafbfc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 10px 0 0;
+  overflow: auto;
+  max-height: 260px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+pre.logs { max-height: 480px; }
+
+/* 关于：更新说明 */
+#ab-notes {
+  max-height: 260px;
+  overflow: auto;
+  background: #fafbfc;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px 12px;
+  margin: 12px 0 0;
+  white-space: pre-wrap;
+}
+
+/* 二维码 */
+.login-done { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.login-done #lg-user { color: var(--ok); margin-top: 0; }
+.qr-wrap { display: flex; gap: 26px; align-items: flex-start; margin-top: 14px; flex-wrap: wrap; }
+#qr {
+  width: 220px; height: 220px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  display: flex; align-items: center; justify-content: center;
+  padding: 6px;
+}
+#qr img, #qr canvas { display: block; }
+.qr-side { display: flex; flex-direction: column; gap: 10px; min-width: 200px; }
+
+/* 设备列表 */
+.dev-list { list-style: none; padding: 0; margin: 14px 0 0; }
+.dev-list .empty { color: var(--muted); padding: 10px 0; }
+.dev {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
+  cursor: pointer;
+  background: #fff;
+}
+.dev:hover { border-color: #c9d2de; }
+.dev.sel { border-color: var(--brand); background: #f5f8ff; }
+.dev-name { font-weight: 600; }
+.dev-meta { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+
+/* 表单 */
+.form { display: flex; flex-direction: column; gap: 14px; margin-top: 12px; }
+.form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.form label.inline { flex-direction: row; align-items: center; gap: 8px; }
+input[type="number"], input[type="text"] {
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  padding: 9px 12px;
+  font-size: 14px;
+  background: #fff;
+  color: var(--text);
+  max-width: 460px;
+}
+input[type="number"] { max-width: 130px; }
+input:focus { outline: 2px solid #d6e2ff; border-color: var(--brand); }
+
+/* 关于页的品牌块：完整版 logo（两道回声）在这个尺寸才看得出来 */
+.brand-card {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.brand-card .brand-logo {
+  width: 88px;
+  height: 88px;
+  border-radius: 22px;
+  flex: none;
+  box-shadow: 0 8px 22px -14px rgba(16,24,40,.5);
+}
+.brand-card .brand-meta { min-width: 0; }
+.brand-card .brand-name {
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: .2px;
+  margin-bottom: 6px;
+}
+/* 标语比全局 .hint（12px）大一档，和 88px 的 logo 才配得上 */
+.brand-card .hint {
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+@media (max-width: 640px) {
+  header { padding: 12px 16px; }
+  main { padding: 16px 14px 50px; }
+  .value { font-size: 17px; }
+  .brand-card { gap: 14px; }
+  .brand-card .brand-logo { width: 64px; height: 64px; border-radius: 16px; }
+  .brand-card .brand-name { font-size: 20px; }
+  .brand-card .hint { font-size: 14px; }
+}

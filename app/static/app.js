@@ -1,0 +1,407 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const api = async (path, opts) => {
+  const r = await fetch(path, opts);
+  const txt = await r.text();
+  let data;
+  try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = { raw: txt }; }
+  if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+  return data;
+};
+const post = (path, body) => api(path, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body || {}),
+});
+
+/* ---------- 标签页 ---------- */
+document.querySelectorAll('.tab').forEach((b) => {
+  b.onclick = () => {
+    document.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((x) => x.classList.remove('active'));
+    b.classList.add('active');
+    $('tab-' + b.dataset.tab).classList.add('active');
+    if (b.dataset.tab === 'device') loadDevices();
+    if (b.dataset.tab === 'logs') loadLogs();
+    if (b.dataset.tab === 'config') loadConfig();
+    if (b.dataset.tab === 'about') loadAbout();
+  };
+});
+
+/* ---------- 状态 ---------- */
+// 已登录时点过「重新登录」，才让二维码露出来
+let qrIntent = false;
+// 正在申请二维码（防止状态轮询和自动出码撞车、反复请求）
+let qrBusy = false;
+// 上次申请时间，失败后别每 2 秒重试一次
+let qrTriedAt = 0;
+// 上一次拿到的状态，按钮点击时用它立即重算视图，不必等下一轮轮询
+let lastStatus = { logged_in: false, poller: {}, qr: {} };
+
+// 没在采集时只能点「启动」，在采集时只能点「停止」
+function setPollerButtons(running) {
+  $('btn-start').disabled = running;
+  $('btn-stop').disabled = !running;
+}
+
+async function refreshStatus() {
+  let s;
+  try { s = await api('/api/status'); } catch (e) { return; }
+  lastStatus = s;
+
+  const p = s.poller || {};
+  // 「在采集」以线程活着且没被叫停为准；点停止后线程可能还在 sleep，不算在采集
+  const running = !!p.alive && !p.stopping;
+  $('dot').className = 'dot ' + (s.logged_in ? (running ? 'ok' : 'idle') : 'bad');
+  $('st-state').textContent = !s.logged_in ? '未登录'
+    : (p.stopping ? '停止中…' : (running ? '运行中' : '已停止'));
+  $('st-detail').textContent = p.last_error ? ('错误：' + p.last_error) : (running ? '正常' : '');
+  setPollerButtons(running);
+  $('st-user').textContent = s.logged_in ? ('已登录 ' + s.user_id) : '未登录';
+  $('st-token').textContent = p.token_age == null ? '' :
+    ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
+  const d = s.device || {};
+  $('st-device').textContent = d.name || d.miot_did || '未选择';
+  $('st-hw').textContent = d.hardware ? (d.hardware + (d.mina_id ? '' : '（未解析）')) : '';
+  $('st-count').textContent = (p.records || 0) + ' / ' + (p.pushed || 0);
+  $('st-lastok').textContent = p.last_ok ? ('最后成功 ' + new Date(p.last_ok * 1000).toLocaleTimeString()) : '';
+  $('st-last').textContent = p.last_record ? JSON.stringify(p.last_record, null, 2) : '—';
+
+  // 登录视图（已登录 / 扫码二选一）
+  syncLoginView(s, p);
+}
+
+/* ---------- 登录 ---------- */
+const QR_TEXT = { idle: '准备中', waiting: '等待扫码', done: '已登录', expired: '二维码已过期', error: '出错了' };
+
+// 根据服务端状态决定显示哪个视图：未登录必须出码，已登录只在点过「重新登录」后出码
+function syncLoginView(s, p) {
+  const q = s.qr || {};
+  const loggedIn = !!s.logged_in;
+
+  // 扫码成功 → 收回二维码，回到「已登录」
+  if (loggedIn && q.state === 'done') qrIntent = false;
+
+  // 没登录时无条件出码；已登录时只有点过「重新登录」才出码
+  const panel = !loggedIn || qrIntent;
+  $('login-done').hidden = !loggedIn || panel;
+  $('login-qr').hidden = !panel;
+  $('btn-cancel').hidden = !loggedIn;
+  if (!panel) $('qr').innerHTML = '';
+
+  if (loggedIn) {
+    $('lg-user').textContent = '已登录' + (s.user_id ? ' · ' + s.user_id : '');
+    $('lg-token').textContent = p.token_age == null ? '' :
+      ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
+  }
+  if (!panel) return;
+
+  $('qr-state').textContent = QR_TEXT[q.state] || q.state || '—';
+  if (q.state === 'waiting') {
+    $('qr-msg').textContent = '剩余 ' + q.expires_in + ' 秒 · 请用米家 App 扫码';
+  } else if (q.message) {
+    $('qr-msg').textContent = q.message;
+  } else if (q.state === 'done') {
+    $('qr-msg').textContent = '账号 ' + (q.user_id || '');
+  } else if (q.state === 'idle') {
+    $('qr-msg').textContent = '正在申请二维码…';
+  }
+
+  // 过期自动换一张；没登录但还没有码（首屏、刚退出登录）也自动来一张
+  // 上一轮二维码已过期时不必等冷却，直接换新的
+  const need = q.state === 'expired' ||
+    (!loggedIn && (q.state === 'idle' || q.state === 'done'));
+  if (need && !qrBusy && (q.state === 'expired' || Date.now() - qrTriedAt > 5000)) requestQr();
+}
+
+async function requestQr() {
+  qrBusy = true;
+  qrTriedAt = Date.now();
+  $('qr-msg').textContent = '正在申请二维码…';
+  $('qr-state').textContent = QR_TEXT.idle;
+  try {
+    const r = await post('/api/login/qr');
+    const box = $('qr');
+    box.innerHTML = '';
+    const img = document.createElement('img');
+    img.src = '/api/login/qr.png?ts=' + Date.now();
+    img.width = 220; img.height = 220; img.alt = '小米登录二维码';
+    img.onerror = () => { box.innerHTML = '<span class="hint">图片加载失败</span>'; };
+    box.appendChild(img);
+    $('qr-state').textContent = QR_TEXT.waiting;
+    $('qr-msg').textContent = '用米家 App 扫码（' + r.expires_in + ' 秒有效）';
+  } catch (e) {
+    $('qr-state').textContent = QR_TEXT.error;
+    $('qr-msg').textContent = e.message;
+  } finally {
+    qrBusy = false;
+  }
+  // 这里不再调 refreshStatus：界面上该更新的已经更新，
+  // 让 2 秒一次的状态轮询去对齐即可，避免「状态没变 → 又申请一次」的死循环。
+}
+$('btn-qr').onclick = requestQr;
+
+function relayoutLogin() { syncLoginView(lastStatus, lastStatus.poller || {}); }
+
+$('btn-relogin').onclick = () => {
+  qrIntent = true;
+  qrTriedAt = 0;
+  $('login-done').hidden = true;      // 立刻切换，别等 2 秒轮询
+  $('login-qr').hidden = false;
+  $('btn-cancel').hidden = false;
+  requestQr();
+};
+// 已登录时看码看烦了，收回去；现有登录不受影响
+$('btn-cancel').onclick = () => {
+  qrIntent = false;
+  $('qr').innerHTML = '';
+  relayoutLogin();
+};
+
+$('btn-logout').onclick = async () => {
+  if (!confirm('退出后会停止采集，确定？')) return;
+  await post('/api/logout');
+  qrIntent = false;
+  qrTriedAt = 0;            // 退出后立刻给新码，不等冷却
+  $('qr').innerHTML = '';
+  refreshStatus();          // 变成未登录 → 自动重新出码
+};
+
+/* ---------- 设备 ---------- */
+async function loadDevices() {
+  const ul = $('dev-list');
+  ul.innerHTML = '<li class="empty">加载中…</li>';
+  try {
+    const r = await api('/api/devices');
+    if (!r.devices.length) { ul.innerHTML = '<li class="empty">没有找到音箱</li>'; return; }
+    const cur = (await api('/api/status')).device || {};
+    ul.innerHTML = '';
+    r.devices.forEach((d) => {
+      const li = document.createElement('li');
+      li.className = 'dev' + (String(d.miot_did) === String(cur.miot_did) ? ' sel' : '');
+      li.innerHTML = '<div class="dev-name">' + (d.name || d.miot_did) + '</div>' +
+        '<div class="dev-meta">' + d.hardware + ' · ' + d.miot_did +
+        (d.online === false ? ' · 离线' : '') + '</div>';
+      li.onclick = async () => {
+        await post('/api/device', { miot_did: d.miot_did, name: d.name });
+        loadDevices();
+      };
+      ul.appendChild(li);
+    });
+  } catch (e) {
+    ul.innerHTML = '<li class="empty">' + e.message + '</li>';
+  }
+}
+$('btn-refresh-dev').onclick = loadDevices;
+
+/* ---------- 设置 ---------- */
+// 上次载入/保存后的表单快照，用来判断有没有改动
+let cfgSig = '';
+
+function readCfgForm() {
+  return {
+    poller: {
+      interval: parseFloat($('cf-interval').value) || 1.5,
+      limit: parseInt($('cf-limit').value, 10) || 10,
+    },
+    sinks: {
+      jsonl: { enabled: $('cf-jsonl').checked },
+      webhook: { enabled: $('cf-wh').checked, url: $('cf-wh-url').value.trim() },
+    },
+  };
+}
+const cfgSigNow = () => JSON.stringify(readCfgForm());
+
+// 数字框留空/越界时不允许保存，避免「看起来没改」却发了个兜底值出去
+function cfgFormValid() {
+  const iv = $('cf-interval').value.trim();
+  const lm = $('cf-limit').value.trim();
+  const ivN = parseFloat(iv);
+  const lmN = parseInt(lm, 10);
+  return iv !== '' && isFinite(ivN) && ivN >= 1 && ivN <= 60
+    && lm !== '' && isFinite(lmN) && lmN >= 1 && lmN <= 50;
+}
+
+// 只有改过（且合法）才让「保存设置」可点
+function syncSaveBtn() {
+  const dirty = cfgSig !== '' && cfgSigNow() !== cfgSig;
+  $('btn-save').disabled = !dirty || !cfgFormValid();
+}
+
+function listenCfg() {
+  ['cf-interval', 'cf-limit', 'cf-wh-url'].forEach((id) => {
+    $(id).addEventListener('input', () => { $('save-msg').textContent = ''; syncSaveBtn(); });
+  });
+  ['cf-jsonl', 'cf-wh'].forEach((id) => {
+    $(id).addEventListener('change', () => { $('save-msg').textContent = ''; syncSaveBtn(); });
+  });
+}
+listenCfg();
+
+async function loadConfig() {
+  // 有未保存的改动就别拿服务端值覆盖掉
+  if (cfgSig && cfgSigNow() !== cfgSig) return;
+  try {
+    const c = await api('/api/config');
+    $('cf-interval').value = c.poller.interval;
+    $('cf-limit').value = c.poller.limit;
+    $('cf-jsonl').checked = !!c.sinks.jsonl.enabled;
+    $('cf-wh').checked = !!c.sinks.webhook.enabled;
+    $('cf-wh-url').value = c.sinks.webhook.url || '';
+    cfgSig = cfgSigNow();
+    syncSaveBtn();
+  } catch (e) { /* ignore */ }
+}
+
+$('btn-save').onclick = async () => {
+  const payload = readCfgForm();
+  try {
+    await post('/api/config', payload);
+    // 服务端会做归一化（比如 1.50 → 1.5），按真正存下的值回填，避免一直显示“有改动”
+    $('cf-interval').value = payload.poller.interval;
+    $('cf-limit').value = payload.poller.limit;
+    $('cf-wh-url').value = payload.sinks.webhook.url;
+    cfgSig = cfgSigNow();
+    syncSaveBtn();
+    $('save-msg').textContent = '已保存 ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    $('save-msg').textContent = e.message;
+  }
+};
+
+$('btn-test').onclick = async () => {
+  $('test-msg').textContent = '发送中…';
+  try {
+    await post('/api/test-push', {
+      webhook: { enabled: true, url: $('cf-wh-url').value.trim() },
+    });
+    $('test-msg').textContent = '推送成功';
+  } catch (e) {
+    $('test-msg').textContent = '失败：' + e.message;
+  }
+};
+
+/* ---------- 采集开关 ---------- */
+// 点完先按目标状态置灰（防连点），再让 refreshStatus 用服务端真实状态纠正
+$('btn-start').onclick = async () => {
+  setPollerButtons(true);
+  try { await post('/api/poller', { action: 'start' }); } finally { refreshStatus(); }
+};
+$('btn-stop').onclick = async () => {
+  setPollerButtons(false);
+  try { await post('/api/poller', { action: 'stop' }); } finally { refreshStatus(); }
+};
+
+/* ---------- 关于 / 升级 ---------- */
+let upManifest = null;      // 检查到的新版本清单，升级时原样回传
+
+async function loadAbout() {
+  try {
+    const v = await api('/api/version');
+    $('ab-ver').textContent = 'EchoRosetta v' + v.version;
+    $('ab-meta').textContent = (v.docker ? '运行在容器内' : '本机直接运行')
+      + ' · 代码目录 ' + v.app_root;
+    $('ab-repo').textContent = 'github.com/' + (v.update_repo || '');
+    const l = v.last || {};
+    if (l.to) {
+      $('ab-last-card').hidden = false;
+      $('ab-last').textContent = 'v' + l.from + ' → v' + l.to + ' · ' +
+        new Date(l.at * 1000).toLocaleString();
+      $('btn-rollback').hidden = !l.backup;     // 回滚过一次就没备份了
+    } else {
+      $('ab-last-card').hidden = true;
+    }
+  } catch (e) {
+    $('ab-ver').textContent = '拿不到版本信息：' + e.message;
+  }
+}
+
+$('btn-check').onclick = async () => {
+  $('ab-msg').textContent = '检查中…';
+  $('btn-upgrade').hidden = true;
+  $('ab-notes').hidden = true;
+  upManifest = null;
+  try {
+    const r = await post('/api/update/check', {});
+    if (r.has_update) {
+      upManifest = r;
+      $('ab-msg').textContent = '发现新版本 v' + r.version + '（当前 v' + r.current + '）';
+      $('ab-new').textContent = 'v' + r.version;
+      $('btn-upgrade').hidden = false;
+      if (r.notes) {
+        $('ab-notes').hidden = false;
+        $('ab-notes').textContent = r.notes;
+      }
+    } else {
+      $('ab-msg').textContent = '已是最新版本 v' + r.current;
+    }
+  } catch (e) {
+    $('ab-msg').textContent = '检查失败：' + e.message;
+  }
+};
+
+// 重启期间接口会断，轮询到新版本号就自动刷新页面
+function waitRestart(target) {
+  let n = 0;
+  const timer = setInterval(async () => {
+    n += 1;
+    try {
+      const v = await api('/api/version');
+      if (!target || v.version === target) {
+        clearInterval(timer);
+        if (typeof location !== 'undefined') location.reload();
+        return;
+      }
+    } catch (e) { /* 正在重启，正常 */ }
+    if (n > 40) {
+      clearInterval(timer);
+      $('ab-msg').textContent = '等太久了，请手动刷新页面';
+    }
+  }, 1500);
+}
+
+$('btn-upgrade').onclick = async () => {
+  if (!upManifest) return;
+  if (!confirm('会用新版本替换程序代码并重启采集器（约 5 秒），确定升级？')) return;
+  $('btn-upgrade').disabled = true;
+  $('ab-msg').textContent = '正在下载并安装…';
+  try {
+    await post('/api/update/apply', upManifest);
+  } catch (e) {
+    $('ab-msg').textContent = '升级失败：' + e.message;
+    $('btn-upgrade').disabled = false;
+    return;
+  }
+  $('ab-msg').textContent = '已安装 v' + upManifest.version + '，正在重启…';
+  waitRestart(upManifest.version);
+};
+
+$('btn-rollback').onclick = async () => {
+  if (!confirm('回滚会用上次的备份覆盖当前代码并重启，确定？')) return;
+  $('ab-rb-msg').textContent = '正在回滚…';
+  try {
+    await post('/api/update/rollback');
+  } catch (e) {
+    $('ab-rb-msg').textContent = '回滚失败：' + e.message;
+    return;
+  }
+  $('ab-rb-msg').textContent = '已回滚，正在重启…';
+  waitRestart(null);
+};
+
+/* ---------- 日志 ---------- */
+async function loadLogs() {
+  if (!document.querySelector('#tab-logs.active') && !$('log-auto').checked) return;
+  try {
+    const r = await api('/api/logs?n=120');
+    $('logs').textContent = r.logs.map((l) => l.t + '  ' + l.msg).join('\n') || '—';
+  } catch (e) { /* ignore */ }
+}
+$('log-auto').onchange = () => { if ($('log-auto').checked) loadLogs(); };
+
+/* ---------- 定时刷新 ---------- */
+// 首屏刷一次，未登录时 syncLoginView 会自动申请二维码
+refreshStatus();
+setInterval(refreshStatus, 2000);
+setInterval(() => { if ($('log-auto').checked) loadLogs(); }, 3000);

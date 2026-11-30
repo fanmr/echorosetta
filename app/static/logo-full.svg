@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="EchoRosetta">
+  <title>EchoRosetta</title>
+  <desc>完整版：页头（约 30px）用缩小版 /static/logo.svg。定制的字母 R：竖笔下来，弧线走到碗底断开，换一条直线（捺）继续。R 的右半——顶横、碗、捺——向右重复两遍，逐级缩小变淡，像同一句话被听见、被翻译、被再说一遍。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1B2A46"/><stop offset="0.6" stop-color="#111A2C"/>
+      <stop offset="1" stop-color="#080D18"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.24" cy="0.14" r="0.8">
+      <stop offset="0" stop-color="#7DD3FC" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#7DD3FC" stop-opacity="0"/>
+    </radialGradient>
+    <!-- 渐变必须 userSpaceOnUse：纯竖直/水平线段的包围盒为零，按默认坐标系会整条不画 -->
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="110" y1="100" x2="400" y2="420">
+      <stop offset="0" stop-color="#38BDF8"/><stop offset="0.5" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <rect width="512" height="512" rx="116" fill="url(#halo)"/>
+
+  <!-- 字 + 回声合起来的墨迹为 128,94 → 473,422，用它居中 -->
+  <g transform="translate(256 256) scale(1.0435) translate(-301 -258)">
+
+    <!-- 回声：R 的右半（顶横、碗、捺）整块被再说两遍；画在正形之前，永远退到后面 -->
+    <g transform="translate(104 0) translate(240 146) scale(0.78) translate(-240 -146)"
+       opacity="0.52" fill="none" stroke="url(#ink)" stroke-width="26"
+       stroke-linecap="round" stroke-linejoin="round">
+      <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+      <path d="M254 322 L 342 396"/>
+    </g>
+    <g transform="translate(156 0) translate(240 146) scale(0.7) translate(-240 -146)"
+       opacity="0.24" fill="none" stroke="url(#ink)" stroke-width="16"
+       stroke-linecap="round" stroke-linejoin="round">
+      <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+      <path d="M254 322 L 342 396"/>
+    </g>
+
+    <!-- R：弧线走到碗底断开，换一条直线继续 -->
+    <g fill="none" stroke="url(#ink)" stroke-width="52" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M154 120 V 396"/>
+      <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+      <path d="M254 322 L 342 396"/>
+    </g>
+  </g>
+</svg>

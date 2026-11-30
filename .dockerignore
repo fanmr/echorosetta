@@ -1,0 +1,15 @@
+data/
+data_local/
+__pycache__/
+*.pyc
+.git/
+.github/
+docs/
+dist/
+scripts/
+custom_components/
+README.md
+CHANGELOG.md
+CONTRIBUTING.md
+SECURITY.md
+LICENSE

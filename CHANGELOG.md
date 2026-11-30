@@ -1,0 +1,61 @@
+# Changelog
+
+格式参照 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
+版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
+
+## [未发布]
+
+<!-- 新改动写在这里，发布时改成 ## [x.y.z] - 日期 -->
+
+## [0.3.0] - 2026-11-29
+
+### Changed
+
+- 项目更名为 **EchoRosetta**：仓库、镜像、容器名、发布包名、HA 集成 domain 全部改为 `echorosetta`
+- 从 0.2.x 升级需要重新添加 HA 集成（webhook 地址会变），想保留原配置的做法见 README 的「升级」
+- 界面与图标整体更新：logo、favicon、社交预览图、HA 集成图标
+
+### Added
+
+- `LICENSE`（MIT）、`CHANGELOG`、`CONTRIBUTING`、`SECURITY`
+- GitHub Actions：语法校验 + 镜像构建冒烟
+- Issue / PR 模板、`.editorconfig`
+
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- 状态页从最近的 JSONL 回填「今日入库」与「最后一条」，容器重启后不再空白
+- 「关于」页：显示版本、代码目录、更新源
+- 检查更新 / 一键升级 / 回滚：下载 → 校验 sha256 → 备份 → 覆盖 → 重启
+- `/update/<文件名>` 静态出口，可直接把发布包放进 `data/update/dist/`
+- `scripts/make_release.py` 打发布包并生成 `version.json`
+
+### Changed
+
+- 「累计采集 / 推送」改为「今日入库 / 本次推送」，语义更准确
+- 去重集合与历史回填合并为一次文件扫描
+
+## [0.1.1] - 2026-11-29
+
+### Added
+
+- HA 集成设置界面顶部显示只读的 Webhook 地址，便于复制
+- 采集中 / 未采集时，「启动」「停止」按钮互斥可用
+- 登录页按状态切换视图：未登录直接出码，已登录显示账号与「重新登录」
+- 设置页「保存」按钮仅在内容改动后可点
+
+## [0.1.0] - 2026-11-28
+
+### Added
+
+- 扫码登录、音箱列表、对话轮询与 rid 去重
+- 输出到本地 JSONL / Webhook
+- 网页管理界面：状态、登录、音箱、设置、日志
+- 配套 Home Assistant 自定义集成：实体清单、二次确认、执行后回查
+
+[未发布]: https://github.com/fanmr/echorosetta/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fanmr/echorosetta/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/fanmr/echorosetta/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/fanmr/echorosetta/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/fanmr/echorosetta/releases/tag/v0.1.0

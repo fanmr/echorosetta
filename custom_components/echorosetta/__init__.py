@@ -1,0 +1,280 @@
+"""EchoRosetta：接收对话文本，按界面配置决定是否接管非米家设备。"""
+
+import asyncio
+import logging
+import time
+
+import voluptuous as vol
+
+from homeassistant.components import webhook
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.helpers import config_validation as cv
+
+from . import control
+from .const import (
+    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFY,
+    CONF_SPEAKER, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
+)
+
+# 二次确认：这些词算「同意执行」
+CONFIRM_WORDS = ("好的", "好", "确定", "确认", "是的", "可以", "行", "启动", "开吧", "确认启动")
+CONFIRM_TTL = 60      # 秒
+DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
+RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
+
+_LOGGER = logging.getLogger(__name__)
+
+SERVICE_SIMULATE = "simulate"
+
+SIMULATE_SCHEMA = vol.Schema({vol.Required("query"): cv.string})
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    data = {**entry.data, **entry.options}
+    webhook_id = data.get("webhook_id")
+
+    if not webhook_id:
+        webhook_id = webhook.async_generate_id()
+        hass.config_entries.async_update_entry(entry, data={**entry.data, "webhook_id": webhook_id})
+
+    async def _on_webhook(hass_: HomeAssistant, webhook_id_: str, request) -> None:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        hass.async_create_task(_handle(hass, entry, payload or {}))
+
+    try:
+        webhook.async_register(hass, DOMAIN, "EchoRosetta", webhook_id, _on_webhook,
+                               allowed_methods=["POST"], local_only=True)
+    except TypeError:      # 老版本没有 local_only 参数
+        webhook.async_register(hass, DOMAIN, "EchoRosetta", webhook_id, _on_webhook)
+
+    hass.data.setdefault(DOMAIN, {})[entry.entry_id] = {
+        "webhook_id": webhook_id, "pending": None}
+
+    async def _simulate(call: ServiceCall) -> None:
+        await _handle(hass, entry, {"query": call.data.get("query", ""),
+                                    "answer": "", "rid": "manual"})
+
+    hass.services.async_register(DOMAIN, SERVICE_SIMULATE, _simulate, schema=SIMULATE_SCHEMA)
+
+    # 用 WARNING 级别：HA 默认只把 warning 以上写进 home-assistant.log，
+    # INFO 会看不到，而用户需要这个地址去填采集器。
+    # 注意：不要用 hass.config.api.base_url —— 这个属性在 2026.x 已经没有了，
+    # 用了会让整个 async_setup_entry 抛异常、集成加载失败。
+    _LOGGER.warning(
+        "EchoRosetta 已就绪。请把「你的 HA 地址 + %s」填到采集器的 Webhook 输出",
+        "/api/webhook/" + webhook_id)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    info = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
+    if info:
+        try:
+            webhook.async_unregister(hass, info["webhook_id"])
+        except Exception:
+            pass
+    if not hass.data.get(DOMAIN):
+        hass.services.async_remove(DOMAIN, SERVICE_SIMULATE)
+    return True
+
+
+async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> None:
+    opts = {**entry.data, **entry.options}
+    query = (payload.get("query") or "").strip()
+    if not query:
+        return
+
+    hass.bus.async_fire("echorosetta_heard", {
+        "query": query, "answer": payload.get("answer", ""), "rid": payload.get("rid", ""),
+    })
+
+    if not opts.get(CONF_ENABLED, True):
+        return
+
+    info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+
+    # ② 去重：同一句只处理一次
+    # 两个来源：① 小米云常把一句记两条（rid 不同、相隔 1~2 秒）；
+    #           ② 同时跑着多个采集器（本地调试实例 + Docker 容器）会各推一遍。
+    # 不去重的后果实测过：说一遍「打开北卧空调」，音箱把「好的，开了」说两遍。
+    now = time.time()
+    rid = (payload.get("rid") or "").strip()
+    seen = info.get("seen_rids") or {}
+    if rid and rid in seen and now - seen[rid] <= RID_TTL:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "reason": "duplicate_rid"})
+        return
+    last = info.get("last_query")
+    if last and last[0] == query and now - last[1] <= DEDUPE_WINDOW:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "reason": "duplicate"})
+        return
+    info["last_query"] = (query, now)
+    if rid:
+        seen[rid] = now
+        if len(seen) > 50:      # 顺手清掉过期的，避免无限增长
+            seen = {k: v for k, v in seen.items() if now - v <= RID_TTL}
+        info["seen_rids"] = seen
+
+    # ① 上一条是「要不要启动 X」，这句可能是答复
+    pend = info.get("pending")
+    if pend:
+        if query in CONFIRM_WORDS and time.time() - pend["ts"] <= CONFIRM_TTL:
+            info["pending"] = None
+            await _run_confirmed(hass, opts, pend["entity_id"])
+            return
+        # 说了别的 → 作废，继续走正常流程
+        info["pending"] = None
+
+    candidates = opts.get(CONF_ENTITIES) or []
+    if not candidates:
+        return
+
+    # 先认设备、再解析动作：动作的含义依赖设备域
+    # （「暖一点」对灯是色温、对空调是温度；「调到 50」对灯是亮度、对空调是温度）
+    entity_id = control.match_entity(hass, query, candidates)
+    if not entity_id:
+        hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": "no_device"})
+        return
+
+    domain = entity_id.split(".", 1)[0]
+    verb, value = control.extract_verb(query, domain)
+    if not verb:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "no_verb"})
+        return
+
+    # 米家设备不动：小爱自己会执行，再动就是重复执行
+    if entity_id in (opts.get(CONF_MI_ENTITIES) or []):
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "mi_device"})
+        return
+
+    state = hass.states.get(entity_id)
+    if state is None:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "entity_missing"})
+        return
+
+    planned = control.plan(domain, verb, value, state)
+    if not planned:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "unsupported"})
+        return
+    service, extra = planned
+
+    # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
+    if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
+        info["pending"] = {"entity_id": entity_id, "ts": time.time()}
+        name = (state.attributes.get("friendly_name") or entity_id)
+        await _hush_and_say(hass, opts, "确定要启动%s吗，回一句好的" % name)
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "need_confirm"})
+        return
+
+    await _hush_and_say(hass, opts, control.confirm_text(domain, verb, value, state))
+
+    attrs = state.attributes
+    before = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
+              attrs.get("percentage"))
+
+    svc_domain, svc_name = service.split(".", 1)
+    try:
+        await hass.services.async_call(
+            svc_domain, svc_name, {"entity_id": entity_id, **extra}, blocking=True)
+    except Exception as exc:
+        _LOGGER.error("调用 %s 失败: %s", service, exc)
+        hass.bus.async_fire("echorosetta_action", {
+            "query": query, "entity_id": entity_id, "service": service, "error": str(exc)})
+        return
+
+    hass.bus.async_fire("echorosetta_action", {
+        "query": query, "entity_id": entity_id, "service": service,
+        "data": extra, "verb": verb,
+    })
+
+    delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
+    if delay > 0:
+        hass.async_create_task(_verify(hass, entity_id, service, before, delay))
+
+
+async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, delay: float) -> None:
+    """执行后回查：状态或关键属性没变就发事件（可选再补一句没响应）。"""
+    await asyncio.sleep(delay)
+    state = hass.states.get(entity_id)
+    if state is None:
+        return
+    attrs = state.attributes
+    after = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
+             attrs.get("percentage"))
+    ok = after != before
+    hass.bus.async_fire("echorosetta_verified", {
+        "entity_id": entity_id, "service": service, "ok": ok,
+        "before": list(before), "after": list(after),
+    })
+    if not ok:
+        _LOGGER.warning("%s 执行 %s 后 %.1f 秒状态未变化，可能设备没响应",
+                        entity_id, service, delay)
+
+
+async def _hush_and_say(hass: HomeAssistant, opts: dict, text: str) -> None:
+    """打断音箱正在说的话，再补一句。失败不影响主流程。"""
+    speaker = opts.get(CONF_SPEAKER)
+    if speaker and not str(speaker).startswith("notify."):
+        try:
+            await hass.services.async_call(
+                "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
+            await asyncio.sleep(0.2)
+        except Exception as exc:
+            _LOGGER.debug("暂停音箱失败: %s", exc)
+    notify = opts.get(CONF_NOTIFY)
+    if notify and text:
+        try:
+            await hass.services.async_call(
+                "notify", "send_message", {"entity_id": notify, "message": text}, blocking=True)
+        except Exception as exc:
+            _LOGGER.debug("补句失败: %s", exc)
+
+
+def _sibling_power(hass, entity_id, candidates):
+    """同一台设备上有没有「电源」开关（洗衣机是电源 + 启停两个开关）。"""
+    from homeassistant.helpers import entity_registry as er
+
+    reg = er.async_get(hass)
+    me = reg.async_get(entity_id)
+    if not me or not me.device_id:
+        return None
+    for cand in candidates or []:
+        if cand == entity_id:
+            continue
+        other = reg.async_get(cand)
+        if not other or other.device_id != me.device_id:
+            continue
+        state = hass.states.get(cand)
+        name = (state.attributes.get("friendly_name") if state else "") or ""
+        if "电源" in name:
+            return cand
+    return None
+
+
+async def _run_confirmed(hass: HomeAssistant, opts: dict, entity_id: str) -> None:
+    """确认后真正执行：先开同设备电源（如果有），再按启停。"""
+    await _hush_and_say(hass, opts, "好的，开始")
+    pwr = _sibling_power(hass, entity_id, opts.get(CONF_ENTITIES) or [])
+    try:
+        if pwr:
+            await hass.services.async_call(
+                "switch", "turn_on", {"entity_id": pwr}, blocking=True)
+            await asyncio.sleep(2)
+        await hass.services.async_call(
+            "switch", "turn_on", {"entity_id": entity_id}, blocking=True)
+    except Exception as exc:
+        _LOGGER.error("确认执行失败 %s: %s", entity_id, exc)
+        return
+    hass.bus.async_fire("echorosetta_action", {
+        "query": "(二次确认)", "entity_id": entity_id,
+        "service": "switch.turn_on", "data": {"power": pwr}, "verb": control.VERB_ON})

@@ -1,0 +1,20 @@
+version: 2
+
+# 本项目几乎没有第三方依赖（采集器只用标准库、集成 requirements 为空），
+# 真正会过期的是两样：工作流里 pin 的 action 版本、基础镜像的补丁版本。
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "ci"
+    open-pull-requests-limit: 3
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "docker"
+    open-pull-requests-limit: 3

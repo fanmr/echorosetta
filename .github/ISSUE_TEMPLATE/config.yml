@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全问题
+    url: https://github.com/fanmr/echorosetta/security/advisories/new
+    about: 请勿公开提交，用私密漏洞报告
+  - name: 使用问题
+    url: https://github.com/fanmr/echorosetta#常见问题
+    about: 先看 README 的常见问题与已知限制

@@ -1,0 +1,11 @@
+simulate:
+  name: 模拟一条口令
+  description: 不经过音箱，直接把一句话喂给接管逻辑，用来调试匹配和动作
+  fields:
+    query:
+      name: 口令文本
+      description: 例如「打开北卧空调」
+      required: true
+      example: 打开北卧空调
+      selector:
+        text:

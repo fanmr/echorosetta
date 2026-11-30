@@ -1,0 +1,12 @@
+{
+  "domain": "echorosetta",
+  "name": "EchoRosetta",
+  "version": "0.3.0",
+  "documentation": "https://github.com/fanmr/echorosetta",
+  "issue_tracker": "https://github.com/fanmr/echorosetta/issues",
+  "requirements": [],
+  "dependencies": ["http"],
+  "codeowners": ["@fanmr"],
+  "iot_class": "local_push",
+  "config_flow": true
+}

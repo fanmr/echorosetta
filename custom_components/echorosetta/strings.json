@@ -1,0 +1,61 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "EchoRosetta",
+        "description": "选择哪些设备允许被语音接管。米家设备不要选进来（小爱自己会执行）。 对「启动」类动作（如洗衣机启停）可勾选这里，语音会先反问一句、你答「好的」才执行。",
+        "data": {
+          "entities": "可接管实体",
+          "speaker": "用于打断的音箱",
+          "notify": "用于补句的播报实体",
+          "verify_delay": "执行后回查秒数",
+          "enabled": "启用接管",
+          "confirm_entities": "需要二次确认的实体"
+        }
+      },
+      "classify": {
+        "title": "确认设备归属",
+        "description": "勾选「属于米家」的实体：小爱自己能控，HA 不会动作。没勾选的一律按非米家处理并接管。",
+        "data": {
+          "mi_entities": "属于米家的实体"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "已经配置过了"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EchoRosetta · 设置",
+        "description": "调整可接管实体与播报方式。 对「启动」类动作（如洗衣机启停）可勾选这里，语音会先反问一句、你答「好的」才执行。\n\n最上面那条是采集器要用的 Webhook 地址，只读、不能改：点进框里 Ctrl+A 全选再复制，填到采集器的「输出 · Webhook」。若只显示 /api/webhook/… 路径，说明 HA 没设「内部地址」，去 设置 → 系统 → 网络 填上再回来。",
+        "data": {
+          "webhook_url": "Webhook 地址（只读，选中复制）",
+          "entities": "可接管实体",
+          "speaker": "用于打断的音箱",
+          "notify": "用于补句的播报实体",
+          "verify_delay": "执行后回查秒数",
+          "enabled": "启用接管",
+          "confirm_entities": "需要二次确认的实体"
+        },
+        "data_description": {
+          "webhook_url": "点进输入框按 Ctrl+A 全选即可复制；卸载重装集成会换一个新地址"
+        }
+      },
+      "classify": {
+        "title": "确认设备归属",
+        "description": "勾选「属于米家」的实体：小爱自己能控，HA 不会动作。没勾选的一律按非米家处理并接管。",
+        "data": {
+          "mi_entities": "属于米家的实体"
+        }
+      }
+    }
+  },
+  "services": {
+    "simulate": {
+      "name": "模拟一条口令",
+      "description": "不经过音箱，直接把一句话喂给接管逻辑，用来调试匹配和动作"
+    }
+  }
+}

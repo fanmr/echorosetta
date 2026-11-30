@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#182741"/>
+      <stop offset="0.55" stop-color="#0D1526"/>
+      <stop offset="1" stop-color="#06090F"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.16" cy="0.2" r="0.7">
+      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="110" y1="100" x2="400" y2="420">
+      <stop offset="0" stop-color="#38BDF8"/>
+      <stop offset="0.5" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="640" fill="url(#bg)"/>
+  <rect width="1280" height="640" fill="url(#halo)"/>
+
+  <!-- logo mark -->
+  <g transform="translate(120 200) scale(0.39)">
+    <rect width="512" height="512" rx="116" fill="#0A1120"/>
+    <g transform="translate(256 256) scale(1.0435) translate(-301 -258)">
+      <g transform="translate(104 0) translate(240 146) scale(0.78) translate(-240 -146)"
+         opacity="0.52" fill="none" stroke="url(#ink)" stroke-width="26"
+         stroke-linecap="round" stroke-linejoin="round">
+        <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+        <path d="M254 322 L 342 396"/>
+      </g>
+      <g transform="translate(156 0) translate(240 146) scale(0.7) translate(-240 -146)"
+         opacity="0.24" fill="none" stroke="url(#ink)" stroke-width="16"
+         stroke-linecap="round" stroke-linejoin="round">
+        <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+        <path d="M254 322 L 342 396"/>
+      </g>
+      <g fill="none" stroke="url(#ink)" stroke-width="52"
+         stroke-linecap="round" stroke-linejoin="round">
+        <path d="M154 120 V 396"/>
+        <path d="M154 146 H 240 A 79 79 0 0 1 240 304 H 230"/>
+        <path d="M254 322 L 342 396"/>
+      </g>
+    </g>
+  </g>
+
+  <g font-family="Inter, 'Segoe UI', system-ui, -apple-system, 'Microsoft YaHei', sans-serif">
+    <text x="352" y="300" fill="#F8FAFC" font-size="86" font-weight="700"
+          letter-spacing="-1.5">EchoRosetta</text>
+    <text x="356" y="366" fill="#94A3B8" font-size="30"
+          letter-spacing="0.3">小爱音箱听到的每一句话，都能变成你的指令</text>
+    <text x="356" y="440" fill="#64748B" font-size="21"
+          letter-spacing="1.2">零依赖 · 扫码登录 · 单容器 · 可选 Home Assistant 接管</text>
+  </g>
+</svg>

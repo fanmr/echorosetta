@@ -1,0 +1,12 @@
+services:
+  echorosetta:
+    build: .
+    image: echorosetta:0.3.0
+    container_name: echorosetta
+    restart: unless-stopped
+    ports:
+      - "19991:8080"        # 宿主机端口:容器端口
+    volumes:
+      - ./data:/data          # 配置、登录态、采集到的记录都在这里
+    environment:
+      - TZ=Asia/Shanghai

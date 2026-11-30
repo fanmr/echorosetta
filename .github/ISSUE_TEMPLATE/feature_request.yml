@@ -1,0 +1,29 @@
+name: 功能建议
+description: 希望它还能做什么
+title: "[建议] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先看看 [已知限制](https://github.com/fanmr/echorosetta#已知限制)，有些功能是刻意没做的。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到的问题
+      description: 描述场景，而不是先给方案。「我想要 X」不如「我每次都要手动做 Y，很麻烦」
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: 你希望怎么做
+      description: 有想法就写，没有也没关系
+
+  - type: textarea
+    id: alternative
+    attributes:
+      label: 试过别的办法吗
+      description: 现在是怎么绕过这个问题的

@@ -1,0 +1,25 @@
+"""常量。"""
+
+DOMAIN = "echorosetta"
+
+CONF_ENTITIES = "entities"
+CONF_MI_ENTITIES = "mi_entities"
+CONF_SPEAKER = "speaker"
+CONF_NOTIFY = "notify"
+CONF_VERIFY = "verify_delay"
+CONF_ENABLED = "enabled"
+CONF_CONFIRM = "confirm_entities"      # 需要二次确认的实体（如洗衣机启停）
+
+# CONF_WEBHOOK_URL 只是设置界面里的只读展示字段，不参与配置；
+# CONF_WEBHOOK_ID 是 HA 生成后存在集成条目里的真 id（用来拼地址）
+CONF_WEBHOOK_URL = "webhook_url"
+CONF_WEBHOOK_ID = "webhook_id"
+
+DEFAULT_VERIFY = 4
+DEFAULT_NAME = "EchoRosetta"
+
+# 实体选择器里允许出现的域（够用即可，避免列表太长）
+SUPPORTED_DOMAINS = [
+    "light", "switch", "climate", "fan", "vacuum", "cover",
+    "media_player", "water_heater", "humidifier", "lock", "input_boolean",
+]

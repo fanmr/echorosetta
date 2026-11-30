@@ -1,0 +1,17 @@
+# 运行数据（配置、登录态、采集到的记录）
+data/
+data_local/
+*.jsonl
+
+# Python
+__pycache__/
+*.pyc
+
+# 发版/临时产物
+*.tgz
+dist/
+qr_test.png
+
+# 本地私有：部署细节（含 webhook id、NAS 路径、账号 id），不进仓库
+.workbuddy/
+任务交接.md

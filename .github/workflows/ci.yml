@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 代码校验
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 语法 / JSON / 翻译 / 版本一致性
+        run: python scripts/check.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: 前端语法
+        run: node --check app/static/app.js
+
+      - name: YAML 校验
+        run: |
+          python -m pip install --quiet pyyaml
+          python - <<'PY'
+          import pathlib, sys
+          import yaml
+          bad = []
+          for p in sorted(pathlib.Path(".github").rglob("*.yml")):
+              try:
+                  yaml.safe_load(p.read_text(encoding="utf-8"))
+              except Exception as exc:
+                  bad.append(f"  ✗ {p}: {exc}")
+          print("\n".join(bad) if bad else "  YAML 全部通过")
+          sys.exit(1 if bad else 0)
+          PY
+
+  docker:
+    name: 镜像构建与启动冒烟
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 构建镜像
+        run: docker build -t echorosetta:test .
+
+      - name: 启动并探活
+        run: |
+          docker run -d --name smoke -p 18080:8080 echorosetta:test
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
+              echo "健康检查通过"
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18080/healthz || { echo "健康检查失败"; docker logs smoke; exit 1; }
+          echo
+          curl -fsS http://127.0.0.1:18080/api/version || { echo "版本接口失败"; docker logs smoke; exit 1; }
+          echo
+          ver=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' app/__init__.py)
+          body=$(curl -fsS http://127.0.0.1:18080/api/version)
+          echo "$body" | grep -qF "\"version\": \"$ver\"" \
+            || { echo "容器里报的版本与源码 __version__ ($ver) 不一致"; exit 1; }
+          test "$(curl -fsS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/)" = "200"
+
+      - name: 清理
+        if: always()
+        run: docker rm -f smoke || true
+
+  # 只在打 tag 或手动触发时跑：QEMU 模拟 arm64 构建慢，没必要挡住每次 push。
+  # 目的是确认「arm64 也能构建出来」，而不是发布镜像 —— 要推到 ghcr 见文件末尾的说明。
+  multiarch:
+    name: 多架构构建（amd64 + arm64）
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-qemu-action@v3
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: 构建两种架构（不推送）
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
