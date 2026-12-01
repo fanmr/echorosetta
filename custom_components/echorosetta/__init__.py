@@ -117,8 +117,12 @@ def _notify_for(hass, speaker):
         return None
     if not cands:
         return None
-    # 优先 play_text 这类「直接念一句」的，其次取名字最短的（通常是主实体）
-    cands.sort(key=lambda e: (0 if "play_text" in e else 1, len(e)))
+    # 只认「播放文本」这一类。同一台音箱的 notify 里还有「播放控制」「执行文本指令」，
+    # 把「好的，开了」丢给后者，小爱会当成一句指令去执行，而不是念出来。
+    cands = [e for e in cands if "play_text" in e]
+    if not cands:
+        return None
+    cands.sort(key=len)
     return cands[0]
 
 
