@@ -94,6 +94,34 @@ def _pick_entity(hass, entity_ids, device_name):
     return None
 
 
+def _notify_for(hass, speaker):
+    """同一台音箱上的播报实体：按实体注册表里的 device_id 找。
+
+    「先停住」和「替它说一句」本来就是一台音箱上的两件事，没必要让用户配两遍。
+    找不到就返回 None —— 那台音箱只停嘴、不补句，动作照常执行。
+    """
+    if not speaker:
+        return None
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        reg = er.async_get(hass)
+        me = reg.async_get(speaker)
+        did = getattr(me, "device_id", None)
+        if not did:
+            return None
+        cands = [e.entity_id for e in reg.entities.values()
+                 if e.device_id == did and e.domain == "notify" and not e.disabled_by]
+    except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也别耽误执行
+        _LOGGER.debug("查同设备的播报实体失败: %s", exc)
+        return None
+    if not cands:
+        return None
+    # 优先 play_text 这类「直接念一句」的，其次取名字最短的（通常是主实体）
+    cands.sort(key=lambda e: (0 if "play_text" in e else 1, len(e)))
+    return cands[0]
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data = {**entry.data, **entry.options}
     webhook_id = data.get("webhook_id")
@@ -180,6 +208,17 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     #           ③ 同时跑着多个采集器（本地调试实例 + Docker 容器）会各推一遍。
     # 不去重的后果实测过：说一遍「打开北卧空调」，音箱把「好的，开了」说两遍。
     now = time.time()
+
+    # 记下「谁在报数据」：设置页会把它显示出来，用户才知道该选哪台音箱
+    if device_name:
+        heard = info.get("heard")
+        if not isinstance(heard, dict):
+            heard = {}
+        heard[device_name] = now
+        if len(heard) > 12:
+            heard = dict(sorted(heard.items(), key=lambda kv: float(kv[1] or 0))[-12:])
+        info["heard"] = heard
+
     seen = info.get("seen_rids") or {}
     if seen_key and seen_key in seen and now - seen[seen_key] <= RID_TTL:
         hass.bus.async_fire("echorosetta_skipped", {
@@ -206,7 +245,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         info["seen_rids"] = seen
 
     speaker = _pick_entity(hass, entity_list(opts, CONF_SPEAKERS, CONF_SPEAKER), device_name)
-    notify = _pick_entity(hass, entity_list(opts, CONF_NOTIFIES, CONF_NOTIFY), device_name)
+    # 播报实体跟着音箱走：同一台设备自动配对，找不到才回落到老配置里手填的那个
+    notify = (_notify_for(hass, speaker)
+              or _pick_entity(hass, entity_list(opts, CONF_NOTIFIES, CONF_NOTIFY), device_name))
 
     # ① 上一条是「要不要启动 X」，这句可能是答复
     pend = info.get("pending")

@@ -4,8 +4,9 @@ DOMAIN = "echorosetta"
 
 CONF_ENTITIES = "entities"
 CONF_MI_ENTITIES = "mi_entities"
-CONF_SPEAKERS = "speakers"             # 用于打断的音箱（可多选）
-CONF_NOTIFIES = "notifies"             # 用于补句的播报实体（可多选）
+CONF_ALLOW_MI = "allow_mi"             # 让米家设备也出现在可接管列表里（默认不显示）
+CONF_SPEAKERS = "speakers"             # 小爱音箱本体（media_player，可多选）
+CONF_NOTIFIES = "notifies"             # 0.3.x 手配的播报实体，现在按设备自动配对，仅作兜底
 CONF_SPEAKER = "speaker"               # 0.3.x 的单选字段，只读不写，升级后自动沿用
 CONF_NOTIFY = "notify"
 CONF_VERIFY = "verify_delay"
