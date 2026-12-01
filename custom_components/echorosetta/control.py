@@ -9,7 +9,10 @@
 import re
 
 # 这些平台的实体认为是"米家的"，小爱自己能控，HA 不动
-MI_PLATFORMS = ("xiaomi_home", "xiaomi_miio", "miio", "switch_as_x", "xiaomi_miot")
+# 分两档：确定是米家的，在配置界面里直接从「可接管实体」列表里排掉，用户不用自己筛；
+# switch_as_x 只是 Switch as X 包装器，包着米家插座的居多、也可能包别的东西，留着让用户复核
+MI_HARD_PLATFORMS = ("xiaomi_home", "xiaomi_miio", "miio", "xiaomi_miot")
+MI_PLATFORMS = MI_HARD_PLATFORMS + ("switch_as_x",)
 
 VERB_ON = "on"
 VERB_OFF = "off"

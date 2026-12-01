@@ -1,5 +1,7 @@
 """配置流程：界面里选实体、选音箱、确认哪些是米家设备。"""
 
+import logging
+
 import voluptuous as vol
 
 from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
@@ -12,7 +14,9 @@ from .const import (
     CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
     entity_list,
 )
-from .control import MI_PLATFORMS
+from .control import MI_HARD_PLATFORMS, MI_PLATFORMS
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _ha_base_url(hass):
@@ -65,13 +69,39 @@ def _auto_mi(hass, entities):
     return out
 
 
-def _base_schema(cur=None):
+def _mi_hard_ids(hass):
+    """注册表里所有「确定是米家」的实体 id，用来在选实体时预先排掉。
+
+    只是前台过滤，判断不出来就返回空（等于不排除）——别让这一步把表单搞崩。
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    try:
+        reg = er.async_get(hass)
+        rows = list(reg.entities.values())
+    except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也不能拦住配置流程
+        _LOGGER.debug("读实体注册表失败，本次不预筛米家设备: %s", exc)
+        return []
+    return [e.entity_id for e in rows
+            if e.platform in MI_HARD_PLATFORMS
+            and str(e.entity_id).split(".", 1)[0] in SUPPORTED_DOMAINS]
+
+
+def _entity_picker(hass, multiple=True):
+    """可接管实体的选择器：米家的不出现在列表里。"""
+    conf = {"multiple": multiple, "domain": SUPPORTED_DOMAINS}
+    mi_ids = _mi_hard_ids(hass)
+    if mi_ids:
+        conf["exclude_entities"] = mi_ids
+    return selector.EntitySelector(selector.EntitySelectorConfig(**conf))
+
+
+def _base_schema(hass, cur=None):
     cur = cur or {}
     return vol.Schema({
         vol.Optional(CONF_ENTITIES,
                      default=cur.get(CONF_ENTITIES) or []):
-            selector.EntitySelector(selector.EntitySelectorConfig(
-                multiple=True, domain=SUPPORTED_DOMAINS)),
+            _entity_picker(hass),
         vol.Optional(CONF_SPEAKERS,
                      default=entity_list(cur, CONF_SPEAKERS, CONF_SPEAKER) or vol.UNDEFINED):
             selector.EntitySelector(selector.EntitySelectorConfig(
@@ -86,8 +116,7 @@ def _base_schema(cur=None):
                 min=0, max=30, step=1, unit_of_measurement="秒",
                 mode=selector.NumberSelectorMode.BOX)),
         vol.Optional(CONF_CONFIRM, default=cur.get(CONF_CONFIRM) or []):
-            selector.EntitySelector(selector.EntitySelectorConfig(
-                multiple=True, domain=SUPPORTED_DOMAINS)),
+            _entity_picker(hass),
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })
@@ -103,6 +132,13 @@ def _classify_schema(hass, entities, default_mi):
     })
 
 
+def _pick_mi(user_input, ents):
+    """只留下还在可接管列表里的米家实体，别留下已删掉的野指针。"""
+    keep = set(ents or [])
+    mi = [e for e in (user_input or {}).get(CONF_MI_ENTITIES) or [] if e in keep]
+    return {CONF_MI_ENTITIES: mi}
+
+
 class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
@@ -115,16 +151,23 @@ class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._data = dict(user_input)
             return await self.async_step_classify()
-        return self.async_show_form(step_id="user", data_schema=_base_schema())
+        return self.async_show_form(step_id="user",
+                                    data_schema=_base_schema(self.hass))
 
     async def async_step_classify(self, user_input=None):
+        ents = self._data.get(CONF_ENTITIES) or []
         if user_input is not None:
             return self.async_create_entry(
-                title=DEFAULT_NAME, data={**self._data, **user_input})
-        ents = self._data.get(CONF_ENTITIES) or []
+                title=DEFAULT_NAME,
+                data={**self._data, **_pick_mi(user_input, ents)})
+        auto = _auto_mi(self.hass, ents)
+        if not auto:
+            # 米家设备在选择器里已经排掉了，没有需要复核的 —— 少让用户点一次
+            return self.async_create_entry(
+                title=DEFAULT_NAME, data={**self._data, CONF_MI_ENTITIES: []})
         return self.async_show_form(
             step_id="classify",
-            data_schema=_classify_schema(self.hass, ents, _auto_mi(self.hass, ents)),
+            data_schema=_classify_schema(self.hass, ents, auto),
             description_placeholders={"count": str(len(ents))})
 
     @staticmethod
@@ -150,18 +193,23 @@ class EchoRosettaOptionsFlow(OptionsFlow):
         self._data = {}
         cur = self._current()
         schema = {**_webhook_fields(self.hass, self.config_entry),
-                  **_base_schema(cur).schema}
+                  **_base_schema(self.hass, cur).schema}
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
 
     async def async_step_classify(self, user_input=None):
-        if user_input is not None:
-            merged = {**self._current(), **(self._data or {}), **user_input}
-            return self.async_create_entry(title="", data=merged)
         cur = self._current()
         ents = (self._data or {}).get(CONF_ENTITIES) or []
-        default = cur.get(CONF_MI_ENTITIES)
+        if user_input is not None:
+            merged = {**cur, **(self._data or {}), **_pick_mi(user_input, ents)}
+            return self.async_create_entry(title="", data=merged)
+        # 老配置里的米家清单可能指向已经不在可接管列表里的实体，先按当前选择过滤
+        default = [e for e in (cur.get(CONF_MI_ENTITIES) or []) if e in ents]
         if not default:
             default = _auto_mi(self.hass, ents)
+        if not default:
+            # 选的里面没有米家，复核这屏没内容可给，直接存
+            return self.async_create_entry(
+                title="", data={**cur, **(self._data or {}), CONF_MI_ENTITIES: []})
         return self.async_show_form(
             step_id="classify",
             data_schema=_classify_schema(self.hass, ents, default),

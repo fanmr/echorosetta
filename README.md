@@ -142,25 +142,28 @@ actions:
 
 ### 安装（两种方式任选）
 
-**方式一：手动拷贝**（不依赖 HACS）
+**方式一：手动拷贝**（最快，不用等应用市场）
 
 ```bash
 cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 # 然后重启 HA
 ```
 
-**方式二：HACS 自定义仓库**（以后升级点一下就行）
+**方式二：应用市场（Marketplace / HACS）**
 
-1. HACS → 集成 → 右上角 ⋮ → **自定义存储库**
-2. 地址填 `https://github.com/fanmr/echorosetta`，类型选 **Integration**，添加
-3. 回到 HACS 搜「EchoRosetta」→ 下载
-4. 重启 HA
+1. 打开 **应用市场**（HA 2026.11 起 HACS 已并入系统，旧版仍是「HACS」）
+2. 右上角 ⋮ → **自定义存储库**
+3. 地址填 `https://github.com/fanmr/echorosetta`，类别选 **Integration**，添加
+4. 搜「EchoRosetta」→ 下载 → 重启 HA
+
+> 下载源选 **GitHub 官方**。若选了镜像（如 `hasscn`）又没在应用市场里登录 GitHub，
+> 查询仓库这一步会被共享出口限流，报的是「仓库不存在」之类的错，很容易误判。
 
 装完打开「设置 → 设备与服务 → 添加集成 → **EchoRosetta**」，两种方式后续步骤一样。
 
 ### 升级
 
-HACS 装的走 HACS：**HACS → 集成 → EchoRosetta → 更新**，然后重启 HA。
+应用市场装的：在应用市场里点 **更新**，然后重启 HA。
 集成版本与采集器同号（`manifest.json` 的 `version` 等于 release tag），发一次版两边一起更。
 
 手动装的覆盖目录即可：
@@ -180,13 +183,24 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 > 想保留原有的实体清单和确认名单：停掉 HA，把 `.storage/core.config_entries` 里那个条目的
 > `domain` 改成 `echorosetta`、`title` 改成 `EchoRosetta` —— webhook id 原样保留，采集器不用改配置。
 
-### 配置两步走
+### 配置一步到位，偶尔两步
 
-1. **选实体**：哪些设备允许被语音接管（多选，支持 light / switch / climate / vacuum / cover / media_player / water_heater / lock…），顺便选「用于打断的音箱」和「用于补句的播报实体」
-2. **确认归属**：集成按设备所属平台自动判定哪些是米家（`xiaomi_home` / `switch_as_x` / `miio`），填进「属于米家的实体」并预先勾好。**拿不准的设备就是在这里决定**
+1. **选实体**：哪些设备允许被语音接管（多选，支持 light / switch / climate / vacuum / cover / media_player / water_heater / lock…）。
+   **米家设备在选择器里已经被排掉了** —— 小爱自己能控，再接管就是执行两遍，所以列表里看不到它们是正常的。
+2. **偶尔会多一步「确认设备归属」**：只有 `switch_as_x` 这类包装器会走到这里（它包着米家插座还是别家的，集成判断不出来），
+   列表里预勾了推断为米家的那几台，取消勾选即视为接管。其余情况直接建好，不会多这一屏。
+
+同一步里还要配两个成对的字段：
+
+| 字段 | 起什么作用 |
+| --- | --- |
+| **先喊停的音箱** | 小爱答不上来时会一直念「没有这个设备」。这些音箱会先被 `media_pause` 停住 |
+| **再说一句的实体** | 停住之后由它把「好的，开了」念出来，一般选 `notify.xxx_play_text` |
+
+之所以要两个：`media_player` 只能暂停、不能播任意文本；`notify` 能播报、不能暂停。缺一个就不出声。
 
 > 音箱与播报实体**都可以多选**，对应采集器里勾的多台音箱：
-> 集成按记录里的 `device.name` 去匹配这些实体的名字，哪台听到的就在哪台打断、补句。
+> 集成按记录里的 `device.name` 去匹配这些实体的名字，哪台听到的就在哪台先停、再说。
 > 名字对不上（比如实体被改成了「客厅那个小爱」）时，这一条只执行动作、不打断也不补句 ——
 > 不会在别的房间突然出声。想让匹配生效，把实体名改成和米家里的设备名一致即可。
 
@@ -333,8 +347,8 @@ app/
   updater.py    检查更新 / 下载安装 / 回滚
   static/       单页前端（原生 JS，二维码由小米生成、服务端转交 PNG）
 custom_components/echorosetta/
-                Home Assistant 自定义集成（HACS 认的就是这个路径）
-hacs.json       HACS 清单（名称、最低 HA 版本）
+                Home Assistant 自定义集成（应用市场认的就是这个路径）
+hacs.json       应用市场清单（名称、最低 HA 版本）
 scripts/
   make_release.py  打发布包 + 生成 .sha256
 docs/            logo 与宣传图
