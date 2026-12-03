@@ -76,9 +76,17 @@ def _auto_mi(hass, entities):
 # 控制它（音量、播放）小爱自己就会，塞进清单只会误勾
 _NOT_CONTROLLABLE = ("media_player",)
 
+# 开关面板上的指示灯：接管它没有意义，从两份清单里都剔掉
+_NOISE_NAMES = ("指示灯",)
+
 
 def _mi_hard_ids(hass):
     """注册表里所有「确定是米家」的实体 id。
+
+    判定按**设备**走，不只看集成平台：米家开关的每个按键常被
+    `switch_as_x` 包成 light，这些 light 的 platform 是 switch_as_x，
+    只按平台判断就会漏掉——用户看到的就是「所有灯还都在第一屏」。
+    同一台设备上只要有一个米家平台的实体，这台设备的所有实体都算米家。
 
     这些不进第一屏的可接管列表（小爱自己能控，再接管会执行两遍）；
     想接管就在第一屏勾「还要接管米家设备」，下一步单独挑。
@@ -93,13 +101,21 @@ def _mi_hard_ids(hass):
     except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也不能拦住配置流程
         _LOGGER.debug("读实体注册表失败，本次不预筛米家设备: %s", exc)
         return []
+    mi_devs = {e.device_id for e in rows
+               if e.platform in MI_HARD_PLATFORMS and e.device_id}
     out = []
     for e in rows:
-        if e.platform not in MI_HARD_PLATFORMS:
+        if e.platform not in MI_HARD_PLATFORMS and e.device_id not in mi_devs:
             continue
         domain = str(e.entity_id).split(".", 1)[0]
-        if domain in SUPPORTED_DOMAINS and domain not in _NOT_CONTROLLABLE:
-            out.append(e.entity_id)
+        if domain not in SUPPORTED_DOMAINS or domain in _NOT_CONTROLLABLE:
+            continue
+        label = str(e.original_name or e.name or "")
+        if any(n in label for n in _NOISE_NAMES):
+            continue
+        out.append(e.entity_id)
+    _LOGGER.debug("米家设备 %d 台，可列进米家清单的实体 %d 个",
+                  len(mi_devs), len(out))
     return out
 
 
