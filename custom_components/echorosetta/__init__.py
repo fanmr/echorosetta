@@ -14,9 +14,8 @@ from homeassistant.helpers import config_validation as cv
 
 from . import control
 from .const import (
-    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFIES,
-    CONF_NOTIFY, CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
-    entity_list,
+    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_SPEAKER,
+    CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN, entity_list,
 )
 
 # 二次确认：这些词算「同意执行」
@@ -249,9 +248,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         info["seen_rids"] = seen
 
     speaker = _pick_entity(hass, entity_list(opts, CONF_SPEAKERS, CONF_SPEAKER), device_name)
-    # 播报实体跟着音箱走：同一台设备自动配对，找不到才回落到老配置里手填的那个
-    notify = (_notify_for(hass, speaker)
-              or _pick_entity(hass, entity_list(opts, CONF_NOTIFIES, CONF_NOTIFY), device_name))
+    # 播报实体只从这台音箱自己身上找：一台音箱对应一个 media_player，
+    # 它的 play_text 按 device_id 自动配对。配不到就只停嘴、不补句。
+    notify = _notify_for(hass, speaker)
 
     # ① 上一条是「要不要启动 X」，这句可能是答复
     pend = info.get("pending")
