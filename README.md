@@ -60,6 +60,9 @@ docker compose up -d --build
 
 打开 `http://<主机IP>:19991`。
 
+> 代码是打进镜像的（只有 `data/` 是挂载卷）。拉了新代码后要重新构建，
+> 否则网页和接口跑的还是旧镜像里的那一份：`docker compose up -d --build`。
+
 不用 compose 也行：
 
 ```bash
