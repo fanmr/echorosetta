@@ -9,17 +9,24 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_ALLOW_MI, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
-    CONF_NOTIFIES, CONF_NOTIFY, CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY,
-    CONF_WEBHOOK_ID, CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN,
-    SUPPORTED_DOMAINS, entity_list,
+    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_NOTIFIES,
+    CONF_NOTIFY, CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, CONF_WEBHOOK_ID,
+    CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
+    entity_list,
 )
 from .control import MI_HARD_PLATFORMS
 
 _LOGGER = logging.getLogger(__name__)
 
-# 「下一步挑米家设备」这屏的临时字段，不落库
+# 「挑米家设备」这屏的临时字段，不落库
 CONF_MI_PICK = "mi_pick"
+
+# 入口菜单的三个按钮（顺序即显示顺序）。
+# HA 的表单里放不进按钮 —— 一个表单只有「提交」一个动作，
+# 所以「挑选米家设备」只能做成菜单项，点它才进那一屏。
+OPT_EDIT = "edit"          # 设备与音箱
+OPT_MI_PICK = "mi_pick"    # 挑选要接管的米家设备
+OPT_SAVE = "save"          # 保存并关闭
 
 
 def _ha_base_url(hass):
@@ -147,9 +154,6 @@ def _base_schema(hass, cur=None):
     return vol.Schema({
         vol.Optional(CONF_ENTITIES, default=ents):
             _entity_picker(allowed),
-        vol.Optional(CONF_ALLOW_MI,
-                     default=bool(cur.get(CONF_ALLOW_MI))):
-            selector.BooleanSelector(),
         vol.Optional(CONF_SPEAKERS, default=speakers or vol.UNDEFINED):
             selector.EntitySelector(selector.EntitySelectorConfig(
                 multiple=True, domain="media_player")),
@@ -166,6 +170,32 @@ def _base_schema(hass, cur=None):
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })
+
+
+def _menu_options(hass):
+    """入口菜单里给哪些按钮：没米家设备就不给「挑米家设备」。"""
+    if _mi_hard_ids(hass):
+        return [OPT_EDIT, OPT_MI_PICK, OPT_SAVE]
+    return [OPT_EDIT, OPT_SAVE]
+
+
+def _summary(hass, cur):
+    """菜单上方那一行概览：不点进去也知道现在配了什么。"""
+    ents = list((cur or {}).get(CONF_ENTITIES) or [])
+    speakers = entity_list(cur or {}, CONF_SPEAKERS, CONF_SPEAKER)
+    confirm = list((cur or {}).get(CONF_CONFIRM) or [])
+    if not ents:
+        head = "还没选要接管的设备"
+    else:
+        n_mi = sum(1 for e in ents if e in set(_mi_hard_ids(hass)))
+        head = "已接管 %d 台设备" % len(ents)
+        if n_mi:
+            head += "（其中米家 %d 台）" % n_mi
+    parts = [head]
+    parts.append("音箱 %d 台" % len(speakers) if speakers else "还没选音箱")
+    if confirm:
+        parts.append("要二次确认 %d 台" % len(confirm))
+    return " · ".join(parts)
 
 
 def _mi_pick_schema(mi_ids, default):
@@ -217,35 +247,46 @@ class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
         self._data = {}
 
     async def async_step_user(self, user_input=None):
+        """入口：一屏按钮，不是表单。
+
+        HA 的表单里只有一个「提交」按钮，放不进额外动作；菜单是唯一能渲染
+        成按钮组的地方，所以「设备与音箱」「挑米家设备」都做成菜单项。
+        """
         if self._async_current_entries():
             return self.async_abort(reason="already_configured")
+        return self.async_show_menu(
+            step_id="user",
+            menu_options=_menu_options(self.hass),
+            description_placeholders={"summary": _summary(self.hass, self._data)})
+
+    async def async_step_edit(self, user_input=None):
         if user_input is not None:
-            self._data = dict(user_input)
-            return await self.async_step_mi_pick()
-        # 从米家清单回来时，_data 里已经是挑完的结果 —— 要显示出来
-        return self.async_show_form(step_id="user",
-                                    data_schema=_base_schema(self.hass, self._data))
+            self._data = {**self._data, **user_input}
+            return await self.async_step_user()      # 回菜单，接着挑米家或直接存
+        return self.async_show_form(
+            step_id="edit",
+            data_schema=_base_schema(self.hass, self._data))
 
     async def async_step_mi_pick(self, user_input=None):
         mi_ids = set(_mi_hard_ids(self.hass))
+        if not mi_ids:          # 菜单里本来就不该有这一项，兜个底
+            return await self.async_step_user()
         ents = list(self._data.get(CONF_ENTITIES) or [])
-        if not self._data.get(CONF_ALLOW_MI) or not mi_ids:
-            # 没勾开关，或者集成里压根没有米家设备 —— 直接存。
-            # mi_entities 是 0.3.x「交给小爱」的标记，这一版不再产生，存盘时清掉
-            self._data[CONF_MI_ENTITIES] = []
-            return self.async_create_entry(title=DEFAULT_NAME, data=dict(self._data))
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
             keep = [e for e in ents if e not in mi_ids]
             self._data[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
-            # 挑完就关掉开关、回第一屏：让用户看到最终清单再提交保存。
-            # 不关的话，回第一屏再提交会又进这一屏，来回打转。
-            self._data[CONF_ALLOW_MI] = False
             return await self.async_step_user()
         return self.async_show_form(
             step_id="mi_pick",
             data_schema=_mi_pick_schema(mi_ids, [e for e in ents if e in mi_ids]),
             description_placeholders={"count": str(len(mi_ids))})
+
+    async def async_step_save(self, user_input=None):
+        data = dict(self._data)
+        # mi_entities 是 0.3.x「交给小爱」的标记，这一版不再产生，存盘时清掉
+        data[CONF_MI_ENTITIES] = []
+        return self.async_create_entry(title=DEFAULT_NAME, data=data)
 
     @staticmethod
     @callback
@@ -259,38 +300,47 @@ class EchoRosettaOptionsFlow(OptionsFlow):
     _data = None
 
     def _current(self):
-        return {**self.config_entry.data, **self.config_entry.options}
+        """entry 里的值 + 本次流程里改过的值。"""
+        return {**self.config_entry.data, **self.config_entry.options,
+                **(self._data or {})}
 
     async def async_step_init(self, user_input=None):
+        return self.async_show_menu(
+            step_id="init",
+            menu_options=_menu_options(self.hass),
+            description_placeholders={
+                "summary": _summary(self.hass, self._current()),
+                "heard": _heard_text(self.hass, self.config_entry)})
+
+    async def async_step_edit(self, user_input=None):
         if user_input is not None:
-            # 顶部两个 webhook 字段只是展示，改了也不落库（id 由 HA 生成）
+            # 顶部 webhook 那两个字段只是展示，改了也不落库（id 由 HA 生成）
             self._data = {k: v for k, v in user_input.items()
                           if k not in (CONF_WEBHOOK_URL, CONF_WEBHOOK_ID)}
-            return await self.async_step_mi_pick()
-        # 从米家清单回来时保留 _data，让它覆盖 entry 里的旧值
-        cur = {**self._current(), **(self._data or {})}
+            return await self.async_step_init()
         schema = {**_webhook_fields(self.hass, self.config_entry),
-                  **_base_schema(self.hass, cur).schema}
+                  **_base_schema(self.hass, self._current()).schema}
         return self.async_show_form(
-            step_id="init", data_schema=vol.Schema(schema),
+            step_id="edit", data_schema=vol.Schema(schema),
             description_placeholders={"heard": _heard_text(self.hass, self.config_entry)})
 
     async def async_step_mi_pick(self, user_input=None):
-        merged = {**self._current(), **(self._data or {})}
         mi_ids = set(_mi_hard_ids(self.hass))
-        ents = list(merged.get(CONF_ENTITIES) or [])
-        if not merged.get(CONF_ALLOW_MI) or not mi_ids:
-            merged[CONF_MI_ENTITIES] = []
-            self._data = merged
-            return self.async_create_entry(title="", data=merged)
+        if not mi_ids:
+            return await self.async_step_init()
+        cur = self._current()
+        ents = list(cur.get(CONF_ENTITIES) or [])
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
             keep = [e for e in ents if e not in mi_ids]
-            merged[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
-            merged[CONF_ALLOW_MI] = False
-            self._data = merged
+            self._data = {**cur, CONF_ENTITIES: list(dict.fromkeys(keep + picked))}
             return await self.async_step_init()
         return self.async_show_form(
             step_id="mi_pick",
             data_schema=_mi_pick_schema(mi_ids, [e for e in ents if e in mi_ids]),
             description_placeholders={"count": str(len(mi_ids))})
+
+    async def async_step_save(self, user_input=None):
+        data = dict(self._current())
+        data[CONF_MI_ENTITIES] = []
+        return self.async_create_entry(title="", data=data)

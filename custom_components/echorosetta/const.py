@@ -3,8 +3,8 @@
 DOMAIN = "echorosetta"
 
 CONF_ENTITIES = "entities"
-CONF_MI_ENTITIES = "mi_entities"
-CONF_ALLOW_MI = "allow_mi"             # 让米家设备也出现在可接管列表里（默认不显示）
+CONF_MI_ENTITIES = "mi_entities"       # 0.3.x「交给小爱」的标记，只读不写，存盘时清空
+CONF_ALLOW_MI = "allow_mi"             # 0.4.0 早期版本用过的开关，已由入口菜单取代，只读不写
 CONF_SPEAKERS = "speakers"             # 小爱音箱本体（media_player，可多选）
 CONF_NOTIFIES = "notifies"             # 0.3.x 手配的播报实体，现在按设备自动配对，仅作兜底
 CONF_SPEAKER = "speaker"               # 0.3.x 的单选字段，只读不写，升级后自动沿用
