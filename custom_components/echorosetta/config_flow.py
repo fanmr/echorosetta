@@ -80,64 +80,80 @@ _NOT_CONTROLLABLE = ("media_player",)
 _NOISE_NAMES = ("指示灯",)
 
 
-def _mi_hard_ids(hass):
-    """注册表里所有「确定是米家」的实体 id。
+def _scan(hass):
+    """扫一遍实体注册表，分成 (米家, 可接管的非米家)。
 
     判定按**设备**走，不只看集成平台：米家开关的每个按键常被
     `switch_as_x` 包成 light，这些 light 的 platform 是 switch_as_x，
     只按平台判断就会漏掉——用户看到的就是「所有灯还都在第一屏」。
     同一台设备上只要有一个米家平台的实体，这台设备的所有实体都算米家。
 
-    这些不进第一屏的可接管列表（小爱自己能控，再接管会执行两遍）；
-    想接管就在第一屏勾「还要接管米家设备」，下一步单独挑。
-
-    只是前台过滤，判断不出来就返回空（等于不排除）——别让这一步把表单搞崩。
+    返回值 `(mi, other)`：`mi` 是米家实体 id 集合（第一屏不列，走单独清单）；
+    `other` 是其余可接管实体 id 的排序列表；`other` 为 None 表示注册表读不到，
+    调用方应退回「按 domain 列全部」。
     """
     from homeassistant.helpers import entity_registry as er
 
     try:
-        reg = er.async_get(hass)
-        rows = list(reg.entities.values())
+        rows = list(er.async_get(hass).entities.values())
     except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也不能拦住配置流程
         _LOGGER.debug("读实体注册表失败，本次不预筛米家设备: %s", exc)
-        return []
+        return set(), None
     mi_devs = {e.device_id for e in rows
                if e.platform in MI_HARD_PLATFORMS and e.device_id}
-    out = []
+    mi, other = set(), []
     for e in rows:
-        if e.platform not in MI_HARD_PLATFORMS and e.device_id not in mi_devs:
-            continue
         domain = str(e.entity_id).split(".", 1)[0]
         if domain not in SUPPORTED_DOMAINS or domain in _NOT_CONTROLLABLE:
             continue
-        label = str(e.original_name or e.name or "")
-        if any(n in label for n in _NOISE_NAMES):
+        if any(n in str(e.original_name or e.name or "") for n in _NOISE_NAMES):
             continue
-        out.append(e.entity_id)
-    _LOGGER.debug("米家设备 %d 台，可列进米家清单的实体 %d 个",
-                  len(mi_devs), len(out))
-    return out
+        if e.platform in MI_HARD_PLATFORMS or e.device_id in mi_devs:
+            mi.add(e.entity_id)
+        else:
+            other.append(e.entity_id)
+    _LOGGER.debug("米家设备 %d 台（%d 个实体），其余可接管 %d 个",
+                  len(mi_devs), len(mi), len(other))
+    return mi, sorted(other)
 
 
-def _entity_picker(mi_ids, multiple=True):
-    """可接管实体的选择器：米家的不在这一屏（下一步有单独的清单）。"""
-    conf = {"multiple": multiple, "domain": SUPPORTED_DOMAINS}
-    if mi_ids:
-        conf["exclude_entities"] = list(mi_ids)
+def _mi_hard_ids(hass):
+    """米家实体 id 列表（第一屏不列，下一步单独挑）。"""
+    return sorted(_scan(hass)[0])
+
+
+def _entity_picker(ids, multiple=True):
+    """可接管实体的选择器。
+
+    用**白名单**而不是 `exclude_entities`：实测某些前端版本上
+    `domain` + `exclude_entities` 一起给时排除不生效，米家实体照样列出来
+    （用户报的就是「第一屏还能看到米家的指示灯」）。白名单只会列出这些，
+    多一个都进不来。
+
+    ids 为 None（读不到注册表）时退回按 domain 列全部。
+    """
+    if ids is None:
+        conf = {"multiple": multiple, "domain": SUPPORTED_DOMAINS}
+    else:
+        # 空列表会让 HA 认为「没限制」而列出全部，占位一个不存在的实体挡住
+        conf = {"multiple": multiple,
+                "include_entities": list(ids) or ["sensor.echorosetta_none"]}
     return selector.EntitySelector(selector.EntitySelectorConfig(**conf))
 
 
 def _base_schema(hass, cur=None):
     cur = cur or {}
-    mi_ids = set(_mi_hard_ids(hass))
-    ents = cur.get(CONF_ENTITIES) or []
+    mi_ids, others = _scan(hass)
+    # 老配置里可能存着米家实体（升级前勾的），别让它们显示成「已选」
+    ents = [e for e in (cur.get(CONF_ENTITIES) or []) if e not in mi_ids]
+    confirm = [e for e in (cur.get(CONF_CONFIRM) or []) if e not in mi_ids]
     speakers = entity_list(cur, CONF_SPEAKERS, CONF_SPEAKER)
     notifies = entity_list(cur, CONF_NOTIFIES, CONF_NOTIFY)
     return vol.Schema({
         vol.Optional(CONF_ENTITIES, default=ents):
-            _entity_picker(mi_ids),
+            _entity_picker(others),
         vol.Optional(CONF_ALLOW_MI,
-                     default=any(e in mi_ids for e in ents)):
+                     default=any(e in mi_ids for e in cur.get(CONF_ENTITIES) or [])):
             selector.BooleanSelector(),
         vol.Optional(CONF_SPEAKERS, default=speakers or vol.UNDEFINED):
             selector.EntitySelector(selector.EntitySelectorConfig(
@@ -150,8 +166,8 @@ def _base_schema(hass, cur=None):
             selector.NumberSelector(selector.NumberSelectorConfig(
                 min=0, max=30, step=1, unit_of_measurement="秒",
                 mode=selector.NumberSelectorMode.BOX)),
-        vol.Optional(CONF_CONFIRM, default=cur.get(CONF_CONFIRM) or []):
-            _entity_picker(mi_ids),
+        vol.Optional(CONF_CONFIRM, default=confirm):
+            _entity_picker(others),
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })
@@ -177,7 +193,8 @@ def _classify_schema(hass, entities, default_mi):
         vol.Optional(CONF_MI_ENTITIES,
                      default=[e for e in (default_mi or []) if e in ents]):
             selector.EntitySelector(selector.EntitySelectorConfig(
-                multiple=True, include_entities=ents)),
+                multiple=True,
+                include_entities=ents or ["sensor.echorosetta_none"])),
     })
 
 
@@ -239,7 +256,8 @@ class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
             return await self.async_step_classify()
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
-            self._data[CONF_ENTITIES] = list(dict.fromkeys(ents + picked))
+            keep = [e for e in ents if e not in mi_ids]
+            self._data[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
             # 这里挑出来的就是要 HA 执行的，不再算「交给小爱」
             self._data[CONF_MI_ENTITIES] = []
             return self.async_create_entry(title=DEFAULT_NAME, data=dict(self._data))
@@ -302,7 +320,8 @@ class EchoRosettaOptionsFlow(OptionsFlow):
             return await self.async_step_classify()
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
-            merged[CONF_ENTITIES] = list(dict.fromkeys(ents + picked))
+            keep = [e for e in ents if e not in mi_ids]
+            merged[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
             merged[CONF_MI_ENTITIES] = []
             return self.async_create_entry(title="", data=merged)
         return self.async_show_form(
