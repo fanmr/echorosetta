@@ -14,7 +14,7 @@ from .const import (
     CONF_WEBHOOK_ID, CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN,
     SUPPORTED_DOMAINS, entity_list,
 )
-from .control import MI_HARD_PLATFORMS, MI_PLATFORMS
+from .control import MI_HARD_PLATFORMS
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,19 +57,6 @@ def _webhook_fields(hass, entry):
         vol.Optional(CONF_WEBHOOK_URL, default=url): selector.TextSelector(
             selector.TextSelectorConfig(read_only=True)),
     }
-
-
-def _auto_mi(hass, entities):
-    """按集成平台自动判断哪些是米家设备（用户仍可在界面里改）。"""
-    from homeassistant.helpers import entity_registry as er
-
-    reg = er.async_get(hass)
-    out = []
-    for eid in entities or []:
-        entry = reg.async_get(eid)
-        if entry and entry.platform in MI_PLATFORMS:
-            out.append(eid)
-    return out
 
 
 # 「可接管设备」里不该出现的东西：音箱本体是用来停嘴/补句的，
@@ -144,16 +131,24 @@ def _entity_picker(ids, multiple=True):
 def _base_schema(hass, cur=None):
     cur = cur or {}
     mi_ids, others = _scan(hass)
-    # 老配置里可能存着米家实体（升级前勾的），别让它们显示成「已选」
-    ents = [e for e in (cur.get(CONF_ENTITIES) or []) if e not in mi_ids]
-    confirm = [e for e in (cur.get(CONF_CONFIRM) or []) if e not in mi_ids]
+    # 0.3.x 遗留：mi_entities 里的是「交给小爱、HA 不执行」的，别当成已接管显示
+    retired = set(cur.get(CONF_MI_ENTITIES) or [])
+    ents = [e for e in (cur.get(CONF_ENTITIES) or []) if e not in retired]
+    confirm = [e for e in (cur.get(CONF_CONFIRM) or []) if e not in retired]
+    # 白名单 = 非米家全集 + 已经配过的（可接管 + 二次确认）。
+    # 已配的必须列出来：挑完米家设备回到这一屏时，用户得能看见它们、
+    # 也能当场取消；不列就等于「配了却看不见」，只能再去米家那一屏翻。
+    if others is None:
+        allowed = None
+    else:
+        allowed = sorted(set(others) | set(ents) | set(confirm))
     speakers = entity_list(cur, CONF_SPEAKERS, CONF_SPEAKER)
     notifies = entity_list(cur, CONF_NOTIFIES, CONF_NOTIFY)
     return vol.Schema({
         vol.Optional(CONF_ENTITIES, default=ents):
-            _entity_picker(others),
+            _entity_picker(allowed),
         vol.Optional(CONF_ALLOW_MI,
-                     default=any(e in mi_ids for e in cur.get(CONF_ENTITIES) or [])):
+                     default=bool(cur.get(CONF_ALLOW_MI))):
             selector.BooleanSelector(),
         vol.Optional(CONF_SPEAKERS, default=speakers or vol.UNDEFINED):
             selector.EntitySelector(selector.EntitySelectorConfig(
@@ -167,7 +162,7 @@ def _base_schema(hass, cur=None):
                 min=0, max=30, step=1, unit_of_measurement="秒",
                 mode=selector.NumberSelectorMode.BOX)),
         vol.Optional(CONF_CONFIRM, default=confirm):
-            _entity_picker(others),
+            _entity_picker(allowed),
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })
@@ -183,26 +178,9 @@ def _mi_pick_schema(mi_ids, default):
     return vol.Schema({
         vol.Optional(CONF_MI_PICK, default=default):
             selector.EntitySelector(selector.EntitySelectorConfig(
-                multiple=True, include_entities=sorted(mi_ids))),
-    })
-
-
-def _classify_schema(hass, entities, default_mi):
-    ents = entities or []
-    return vol.Schema({
-        vol.Optional(CONF_MI_ENTITIES,
-                     default=[e for e in (default_mi or []) if e in ents]):
-            selector.EntitySelector(selector.EntitySelectorConfig(
                 multiple=True,
-                include_entities=ents or ["sensor.echorosetta_none"])),
+                include_entities=sorted(mi_ids) or ["sensor.echorosetta_none"])),
     })
-
-
-def _pick_mi(user_input, ents):
-    """只留下还在可接管列表里的米家实体，别留下已删掉的野指针。"""
-    keep = set(ents or [])
-    mi = [e for e in (user_input or {}).get(CONF_MI_ENTITIES) or [] if e in keep]
-    return {CONF_MI_ENTITIES: mi}
 
 
 def _heard_text(hass, entry):
@@ -244,43 +222,30 @@ class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             self._data = dict(user_input)
             return await self.async_step_mi_pick()
+        # 从米家清单回来时，_data 里已经是挑完的结果 —— 要显示出来
         return self.async_show_form(step_id="user",
-                                    data_schema=_base_schema(self.hass))
+                                    data_schema=_base_schema(self.hass, self._data))
 
     async def async_step_mi_pick(self, user_input=None):
         mi_ids = set(_mi_hard_ids(self.hass))
         ents = list(self._data.get(CONF_ENTITIES) or [])
         if not self._data.get(CONF_ALLOW_MI) or not mi_ids:
-            # 没勾，或者集成里压根没有米家设备：把清单里的米家设备剔掉就继续
-            self._data[CONF_ENTITIES] = [e for e in ents if e not in mi_ids]
-            return await self.async_step_classify()
+            # 没勾开关，或者集成里压根没有米家设备 —— 直接存。
+            # mi_entities 是 0.3.x「交给小爱」的标记，这一版不再产生，存盘时清掉
+            self._data[CONF_MI_ENTITIES] = []
+            return self.async_create_entry(title=DEFAULT_NAME, data=dict(self._data))
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
             keep = [e for e in ents if e not in mi_ids]
             self._data[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
-            # 这里挑出来的就是要 HA 执行的，不再算「交给小爱」
-            self._data[CONF_MI_ENTITIES] = []
-            return self.async_create_entry(title=DEFAULT_NAME, data=dict(self._data))
+            # 挑完就关掉开关、回第一屏：让用户看到最终清单再提交保存。
+            # 不关的话，回第一屏再提交会又进这一屏，来回打转。
+            self._data[CONF_ALLOW_MI] = False
+            return await self.async_step_user()
         return self.async_show_form(
             step_id="mi_pick",
             data_schema=_mi_pick_schema(mi_ids, [e for e in ents if e in mi_ids]),
             description_placeholders={"count": str(len(mi_ids))})
-
-    async def async_step_classify(self, user_input=None):
-        ents = self._data.get(CONF_ENTITIES) or []
-        if user_input is not None:
-            return self.async_create_entry(
-                title=DEFAULT_NAME,
-                data={**self._data, **_pick_mi(user_input, ents)})
-        auto = _auto_mi(self.hass, ents)
-        if not auto:
-            # 米家设备不在这一屏，没有需要复核的 —— 少让用户点一次
-            return self.async_create_entry(
-                title=DEFAULT_NAME, data={**self._data, CONF_MI_ENTITIES: []})
-        return self.async_show_form(
-            step_id="classify",
-            data_schema=_classify_schema(self.hass, ents, auto),
-            description_placeholders={"count": str(len(ents))})
 
     @staticmethod
     @callback
@@ -297,13 +262,13 @@ class EchoRosettaOptionsFlow(OptionsFlow):
         return {**self.config_entry.data, **self.config_entry.options}
 
     async def async_step_init(self, user_input=None):
-        cur = self._current()
         if user_input is not None:
             # 顶部两个 webhook 字段只是展示，改了也不落库（id 由 HA 生成）
             self._data = {k: v for k, v in user_input.items()
                           if k not in (CONF_WEBHOOK_URL, CONF_WEBHOOK_ID)}
             return await self.async_step_mi_pick()
-        self._data = {}
+        # 从米家清单回来时保留 _data，让它覆盖 entry 里的旧值
+        cur = {**self._current(), **(self._data or {})}
         schema = {**_webhook_fields(self.hass, self.config_entry),
                   **_base_schema(self.hass, cur).schema}
         return self.async_show_form(
@@ -315,35 +280,17 @@ class EchoRosettaOptionsFlow(OptionsFlow):
         mi_ids = set(_mi_hard_ids(self.hass))
         ents = list(merged.get(CONF_ENTITIES) or [])
         if not merged.get(CONF_ALLOW_MI) or not mi_ids:
-            merged[CONF_ENTITIES] = [e for e in ents if e not in mi_ids]
+            merged[CONF_MI_ENTITIES] = []
             self._data = merged
-            return await self.async_step_classify()
+            return self.async_create_entry(title="", data=merged)
         if user_input is not None:
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
             keep = [e for e in ents if e not in mi_ids]
             merged[CONF_ENTITIES] = list(dict.fromkeys(keep + picked))
-            merged[CONF_MI_ENTITIES] = []
-            return self.async_create_entry(title="", data=merged)
+            merged[CONF_ALLOW_MI] = False
+            self._data = merged
+            return await self.async_step_init()
         return self.async_show_form(
             step_id="mi_pick",
             data_schema=_mi_pick_schema(mi_ids, [e for e in ents if e in mi_ids]),
             description_placeholders={"count": str(len(mi_ids))})
-
-    async def async_step_classify(self, user_input=None):
-        cur = self._current()
-        ents = (self._data or {}).get(CONF_ENTITIES) or []
-        if user_input is not None:
-            merged = {**cur, **(self._data or {}), **_pick_mi(user_input, ents)}
-            return self.async_create_entry(title="", data=merged)
-        # 老配置里的米家清单可能指向已经不在可接管列表里的实体，先按当前选择过滤
-        default = [e for e in (cur.get(CONF_MI_ENTITIES) or []) if e in ents]
-        if not default:
-            default = _auto_mi(self.hass, ents)
-        if not default:
-            # 选的里面没有米家，复核这屏没内容可给，直接存
-            return self.async_create_entry(
-                title="", data={**cur, **(self._data or {}), CONF_MI_ENTITIES: []})
-        return self.async_show_form(
-            step_id="classify",
-            data_schema=_classify_schema(self.hass, ents, default),
-            description_placeholders={"count": str(len(ents))})
