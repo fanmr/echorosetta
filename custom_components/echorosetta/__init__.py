@@ -227,19 +227,10 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "reason": "duplicate_rid"})
         return
-    # 文本去重看「最近 N 句」，不是只看上一条：
-    # 客厅说完「打开台灯」、书房插了句「今天天气」，再来一遍不该被执行两次
-    key = _norm_query(query)
+    # 文本去重的判断挪到「确定要接管」之后（见下）：闲聊、没匹配到设备的句子
+    # 不该占位 —— 占了位，另一台音箱的同句就会被当成「重复」只剩停嘴，
+    # 可它压根不该被打断。
     recent = info.get("recent_queries") or {}
-    if key and key in recent and now - recent[key] <= DEDUPE_WINDOW:
-        hass.bus.async_fire("echorosetta_skipped", {
-            "query": query, "device": dev, "reason": "duplicate"})
-        return
-    if key:
-        recent[key] = now
-        if len(recent) > 20:      # 顺手清掉过期的，避免无限增长
-            recent = {k: v for k, v in recent.items() if now - v <= DEDUPE_WINDOW}
-        info["recent_queries"] = recent
     info["last_query"] = (query, now)      # 保留：调试与老数据兼容用
     if seen_key:
         seen[seen_key] = now
@@ -251,6 +242,20 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     # 播报实体只从这台音箱自己身上找：一台音箱对应一个 media_player，
     # 它的 play_text 按 device_id 自动配对。配不到就只停嘴、不补句。
     notify = _notify_for(hass, speaker)
+
+    # ③ 同句去重（拦）：这一句刚被接管过，说明别的音箱也听到了。
+    #    动作不再执行、也不补句，但**这一台照样要停嘴**——
+    #    这会儿小爱正念着「没有这个设备」，不压住它，两台就一起念。
+    #    注意要挡在「处理 pending」之前：否则第二台会把第一台刚问出去的
+    #    「确定要启动洗衣机吗」当成「说了别的」作废，用户答「好的」就没人接了。
+    key = _norm_query(query)
+    if key and key in recent and now - recent[key] <= DEDUPE_WINDOW:
+        await _hush_and_say(hass, speaker, None, "")
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "device": dev, "reason": "duplicate",
+            "speaker": speaker, "hushed": bool(speaker)})
+        _LOGGER.debug("同句已由别的音箱接管，这台只停嘴：%s / %s", query, device_name or "?")
+        return
 
     # ① 上一条是「要不要启动 X」，这句可能是答复
     pend = info.get("pending")
@@ -298,6 +303,14 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
             "query": query, "entity_id": entity_id, "reason": "unsupported"})
         return
     service, extra = planned
+
+    # 记下「这一句已经被接管」—— 8 秒内再来同句（另一台也听到了）只停嘴。
+    # 放在动作之前：两台记录相隔 1~2 秒，先占位才拦得住。
+    if key:
+        recent[key] = now
+        if len(recent) > 20:      # 顺手清掉过期的，避免无限增长
+            recent = {k: v for k, v in recent.items() if now - v <= DEDUPE_WINDOW}
+        info["recent_queries"] = recent
 
     # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
     if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
@@ -365,7 +378,8 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str) -> None
         try:
             await hass.services.async_call(
                 "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
-            await asyncio.sleep(0.2)
+            if notify and text:      # 只为补句留缓冲；纯打断不用等
+                await asyncio.sleep(0.2)
         except Exception as exc:
             _LOGGER.debug("暂停音箱失败: %s", exc)
     if notify and text:
