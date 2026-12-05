@@ -392,7 +392,7 @@ flow = cf.EchoRosettaOptionsFlow()
 flow.hass = h
 flow.config_entry = entry
 
-# 用户在「设备与音箱」里 X 掉空调、加上北卧音箱，点提交，**没有再点「保存并关闭」**
+# 用户在「设备与音箱」里 X 掉空调、加上北卧音箱，点提交，**没有再点菜单里的「完成」**
 asyncio.run(flow.async_step_edit({
     "entities": [VAC], "speakers": [SPK, SPK_NB], "verify_delay": 4.0,
     "confirm_entities": [], "enabled": True, "aliases": ""}))

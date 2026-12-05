@@ -26,7 +26,7 @@ CONF_MI_PICK = "mi_pick"
 # 所以「挑选米家设备」只能做成菜单项，点它才进那一屏。
 OPT_EDIT = "edit"          # 设备与音箱
 OPT_MI_PICK = "mi_pick"    # 挑选要接管的米家设备
-OPT_SAVE = "save"          # 保存并关闭
+OPT_SAVE = "save"          # 完成：只是关掉对话框，改动已在各屏提交时落库
 
 
 def _ha_base_url(hass):
@@ -333,12 +333,12 @@ class EchoRosettaOptionsFlow(OptionsFlow):
                 **(self._data or {})}
 
     def _persist(self):
-        """把改动立刻写进 entry，不必再回菜单点「保存并关闭」。
+        """把改动立刻写进 entry，不靠菜单里的「完成」。
 
         以前 edit 屏提交只写内存（`self._data`），要等菜单里的「保存并关闭」
         才 `async_create_entry`。用户点完提交、以为改好了直接退出，改动就悄悄
         丢了 —— 实测「X 掉的床头灯又回来、新加的北卧音箱没了」。
-        现在每一步提交都落库；「保存并关闭」只剩关掉对话框的作用。
+        现在每一屏提交都落库；「完成」只是关掉对话框，说什么都不用再存一次。
         """
         data = dict(self._current())
         data[CONF_MI_ENTITIES] = []          # 0.3.x 的标记，不再产生
@@ -389,7 +389,7 @@ class EchoRosettaOptionsFlow(OptionsFlow):
             description_placeholders={"count": str(len(mi_ids))})
 
     async def async_step_save(self, user_input=None):
-        # 每一步都已经存过了，这里只是关掉对话框（再写一次，让 entry reload 生效）
+        # 每一步都已经存过了，这里只是关掉对话框（_persist 幂等，没变化就不写）
         self._persist()
         data = dict(self._current())
         data[CONF_MI_ENTITIES] = []
