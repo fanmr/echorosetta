@@ -11,6 +11,8 @@ import pathlib
 import sys
 import types
 
+import voluptuous as vol
+
 # ---------- 桩：homeassistant ----------
 
 
@@ -29,6 +31,19 @@ class _Base:
 class _Flow(_Base):
     def __init_subclass__(cls, **kw):
         super().__init_subclass__()
+
+    # HA 的流程方法，桩里只要不抛错、能把参数带回来
+    def async_show_menu(self, **kw):
+        return ("menu", kw)
+
+    def async_show_form(self, **kw):
+        return ("form", kw)
+
+    def async_abort(self, **kw):
+        return ("abort", kw)
+
+    def async_create_entry(self, **kw):
+        return ("create", kw)
 
 
 mod("homeassistant")
@@ -49,15 +64,21 @@ class _Cfg:
         self.__dict__.update(kw)
 
 
-class _Selector:
+class _Selector(vol.Marker):
+    """HA 的 selector 继承 vol.Marker；桩里也得这样，vol.Schema 才编得过。"""
+
     def __init__(self, *a, **k):
         pass
+
+    def __call__(self, value):
+        return value
 
 
 mod("homeassistant.helpers.selector",
     EntitySelector=_Selector, EntitySelectorConfig=_Cfg,
     TextSelector=_Selector, TextSelectorConfig=_Cfg,
     NumberSelector=_Selector, NumberSelectorConfig=_Cfg,
+    NumberSelectorMode=types.SimpleNamespace(BOX="box"),
     BooleanSelector=_Selector)
 
 # ---------- 假注册表 ----------
@@ -182,6 +203,7 @@ pkg.__path__ = [str(ROOT / "custom_components" / "echorosetta")]
 sys.modules["cc"] = pkg
 control = importlib.import_module("cc.control")
 init = importlib.import_module("cc.__init__")
+cf = importlib.import_module("cc.config_flow")
 
 hass = Hass(states, ents, areas, devs)
 
@@ -337,6 +359,64 @@ check("反问后 8 秒内另一台同句只停嘴（不再问一遍）",
 h = asyncio.run(run("打开洗干", "客厅音箱", [SPK], {"confirm_entities": [WASH_DRY]}))
 pend = (h.data.get("echorosetta") or {}).get("e1", {}).get("pending")
 check("二次确认仍然生效（洗干 → 先问）", bool(pend), h.data)
+
+print("\n== 配置保存：提交即落库 ==")
+
+
+class FakeEntries:
+    """只管 options 的 config_entries，记录每次写入。"""
+
+    def __init__(self, entry):
+        self.entry = entry
+        self.writes = []
+
+    def async_update_entry(self, entry, options=None, data=None):
+        if options is not None:
+            entry.options = options
+            self.writes.append(options)
+        if data is not None:
+            entry.data = data
+
+
+entry = Entry2({"entities": [VAC, AC], "speakers": [SPK], "verify_delay": 4.0,
+                "confirm_entities": [], "enabled": True, "webhook_id": "wid"})
+entry.options = {}
+# 加一台米家设备，用来测「挑米家设备」也会即时落库
+mi_ent = Entry("switch.mi_kettle", "电水壶", None, "d-mi")
+mi_ent.platform = "xiaomi_home"
+ents.append(mi_ent)
+devs["d-mi"] = "电水壶"
+h = Hass(states, ents, areas, devs)
+h.config_entries = FakeEntries(entry)
+flow = cf.EchoRosettaOptionsFlow()
+flow.hass = h
+flow.config_entry = entry
+
+# 用户在「设备与音箱」里 X 掉空调、加上北卧音箱，点提交，**没有再点「保存并关闭」**
+asyncio.run(flow.async_step_edit({
+    "entities": [VAC], "speakers": [SPK, SPK_NB], "verify_delay": 4.0,
+    "confirm_entities": [], "enabled": True, "aliases": ""}))
+check("X 掉的实体真的从配置里没了", entry.options.get("entities") == [VAC], entry.options)
+check("新加的音箱真的进了配置", entry.options.get("speakers") == [SPK, SPK_NB], entry.options)
+check("提交一次就写了盘", len(h.config_entries.writes) == 1, h.config_entries.writes)
+check("webhook_id 没被塞进 options", "webhook_id" not in entry.options, entry.options)
+
+# 再进一次「设备与音箱」：表单默认值应该反映刚保存的配置
+form = asyncio.run(flow.async_step_edit())
+defaults = {str(k): (k.default() if callable(k.default) else k.default)
+            for k in form[1]["data_schema"].schema}
+check("再进这一屏，看到的是刚改完的值",
+      defaults.get("entities") == [VAC] and defaults.get("speakers") == [SPK, SPK_NB],
+      defaults)
+
+# 挑米家设备也即时落库（不用回去点保存）
+mi = [e for e in cf._mi_hard_ids(h) if e]
+if mi:
+    asyncio.run(flow.async_step_mi_pick({"mi_pick": [mi[0]]}))
+    check("挑完米家设备也即时保存", mi[0] in (entry.options.get("entities") or []),
+          entry.options)
+else:
+    print("  - 桩里没有米家设备，跳过 mi_pick 落库用例")
 
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:

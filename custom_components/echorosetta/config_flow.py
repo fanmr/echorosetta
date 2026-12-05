@@ -332,6 +332,25 @@ class EchoRosettaOptionsFlow(OptionsFlow):
         return {**self.config_entry.data, **self.config_entry.options,
                 **(self._data or {})}
 
+    def _persist(self):
+        """把改动立刻写进 entry，不必再回菜单点「保存并关闭」。
+
+        以前 edit 屏提交只写内存（`self._data`），要等菜单里的「保存并关闭」
+        才 `async_create_entry`。用户点完提交、以为改好了直接退出，改动就悄悄
+        丢了 —— 实测「X 掉的床头灯又回来、新加的北卧音箱没了」。
+        现在每一步提交都落库；「保存并关闭」只剩关掉对话框的作用。
+        """
+        data = dict(self._current())
+        data[CONF_MI_ENTITIES] = []          # 0.3.x 的标记，不再产生
+        data.pop(CONF_WEBHOOK_ID, None)      # 由 entry.data 保存，别塞进 options
+        if data == dict(self.config_entry.options or {}):
+            return
+        self.hass.config_entries.async_update_entry(self.config_entry, options=data)
+        _LOGGER.info(
+            "EchoRosetta 配置已即时保存：%d 个实体、%d 台音箱",
+            len(data.get(CONF_ENTITIES) or []),
+            len(entity_list(data, CONF_SPEAKERS, CONF_SPEAKER)))
+
     async def async_step_init(self, user_input=None):
         return self.async_show_menu(
             step_id="init",
@@ -342,8 +361,9 @@ class EchoRosettaOptionsFlow(OptionsFlow):
 
     async def async_step_edit(self, user_input=None):
         if user_input is not None:
-            # 顶部 webhook 那两个字段只是展示，改了也不落库（id 由 HA 生成）
-            self._data = _clean(user_input)
+            # 合并而不是替换：表单万一漏传某个字段，别把原来的值抹掉
+            self._data = {**self._current(), **_clean(user_input)}
+            self._persist()
             return await self.async_step_init()
         schema = {**_webhook_fields(self.hass, self.config_entry),
                   **_base_schema(self.hass, self._current()).schema}
@@ -361,6 +381,7 @@ class EchoRosettaOptionsFlow(OptionsFlow):
             picked = [e for e in (user_input.get(CONF_MI_PICK) or []) if e in mi_ids]
             keep = [e for e in ents if e not in mi_ids]
             self._data = {**cur, CONF_ENTITIES: list(dict.fromkeys(keep + picked))}
+            self._persist()
             return await self.async_step_init()
         return self.async_show_form(
             step_id="mi_pick",
@@ -368,6 +389,8 @@ class EchoRosettaOptionsFlow(OptionsFlow):
             description_placeholders={"count": str(len(mi_ids))})
 
     async def async_step_save(self, user_input=None):
+        # 每一步都已经存过了，这里只是关掉对话框（再写一次，让 entry reload 生效）
+        self._persist()
         data = dict(self._current())
         data[CONF_MI_ENTITIES] = []
         return self.async_create_entry(title="", data=data)
