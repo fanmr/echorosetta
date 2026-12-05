@@ -104,19 +104,19 @@ class Hass:
         self._areas = {k: Area(v) for k, v in (areas or {}).items()}
         self._devs = {k: Dev(v) for k, v in (devs or {}).items()}
 
+        # 注意：这些闭包必须绑到 self，不要绑模块级的 hass ——
+        # 否则第二个 Hass 实例看到的还是第一个的注册表（跨实例测试会假通过）
+        me = self
+
         class AR:
             def async_get_area(_s, aid):
-                return hass._areas.get(aid)
+                return me._areas.get(aid)
 
         class DR:
             def async_get(_s, did):
-                return hass._devs.get(did)
+                return me._devs.get(did)
 
-        class ER:
-            def async_get(_s, hass_):
-                return hass._er
-
-        mod("homeassistant.helpers.entity_registry", async_get=lambda h: hass._er)
+        mod("homeassistant.helpers.entity_registry", async_get=lambda h: me._er)
         mod("homeassistant.helpers.area_registry", async_get=lambda h: AR())
         mod("homeassistant.helpers.device_registry", async_get=lambda h: DR())
         helpers.entity_registry = sys.modules["homeassistant.helpers.entity_registry"]
@@ -139,6 +139,9 @@ WASH_DRY_STOP = "switch.xi_gan_yi_ti_ji_qi_ting"                  # 洗干一体
 DUPLEX = "switch.fu_shi_gun_tong_xi_yi_ji_xi_yi_ji_dian_yuan"     # 复式洗衣机电源
 DUPLEX_STOP = "switch.fu_shi_gun_tong_xi_yi_ji_qi_ting"           # 复式洗衣机启停
 SPK = "media_player.xiaomi_cn_1177303034_l17a"
+SPK_NB = "media_player.xiaomi_cn_586301960_l05c"                   # 北卧音箱（L05C）
+NOTIFY = "notify.xiaomi_cn_1177303034_l17a_play_text_a_7_3"
+NOTIFY_NB = "notify.xiaomi_cn_586301960_l05c_play_text_a_5_3"
 
 CANDIDATES = [VAC, AC, WASH_DRY, DUPLEX]
 
@@ -150,9 +153,13 @@ ents = [
     Entry(DUPLEX, "主洗筒电源", "a-bath", "d-duplex"),
     Entry(DUPLEX_STOP, "启停", "a-bath", "d-duplex"),
     Entry(SPK, "音箱", "a-living", "d-spk"),
+    Entry(NOTIFY, "播放文本", "a-living", "d-spk"),
+    Entry(SPK_NB, "音箱", "a-beiwo", "d-spk-nb"),
+    Entry(NOTIFY_NB, "播放文本", "a-beiwo", "d-spk-nb"),
 ]
 devs = {"d-vac": "扫地机", "d-ac": "空调", "d-washdry": "洗干一体机",
-        "d-duplex": "复式滚筒洗衣机", "d-spk": "客厅音箱"}
+        "d-duplex": "复式滚筒洗衣机", "d-spk": "客厅音箱",
+        "d-spk-nb": "北卧音箱"}
 areas = {"a-beiwo": "北卧", "a-bath": "卫生间", "a-living": "客厅"}
 
 states = {
@@ -163,6 +170,7 @@ states = {
     DUPLEX: State(DUPLEX, "复式洗衣机电源"),
     DUPLEX_STOP: State(DUPLEX, "复式洗衣机启停"),
     SPK: State(SPK, "客厅音箱 音箱"),
+    SPK_NB: State(SPK_NB, "北卧音箱 音箱"),
 }
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -238,12 +246,18 @@ check("别名优先认", eid == DUPLEX, (eid, rivals))
 
 print("\n== 音箱配对（跨房间不串台）==")
 pick = init._pick_entity
-check("北卧说话 + 只配了客厅 → 不吭声", pick(hass, [SPK], "北卧音箱") is None)
-check("客厅说话 + 只配了客厅 → 客厅", pick(hass, [SPK], "客厅音箱") == SPK)
+check("北卧说话 + 只勾了客厅 → 自动配到北卧", pick(hass, [SPK], "北卧音箱") == SPK_NB)
+check("客厅说话 + 只勾了客厅 → 客厅", pick(hass, [SPK], "客厅音箱") == SPK)
+check("两台都勾了 → 按名字取北卧", pick(hass, [SPK, SPK_NB], "北卧音箱") == SPK_NB)
 check("老采集器不报设备名 → 用那一台", pick(hass, [SPK], "") == SPK)
-check("没配音箱 → 不吭声", pick(hass, [], "客厅音箱") is None)
+check("一台都没勾 → 也按名字自动配", pick(hass, [], "客厅音箱") == SPK)
 
-print("\n== 端到端：北卧说话，客厅不该「好的」==")
+# 换一套实体：这次 HA 里真的没有北卧音箱
+plain = [e for e in ents if e.entity_id not in (SPK_NB, NOTIFY_NB)]
+hass_plain = Hass(states, plain, areas, devs)
+check("HA 里也没有这台 → 不吭声", pick(hass_plain, [SPK], "北卧音箱") is None)
+
+print("\n== 端到端：北卧说话，不该客厅「好的」==")
 
 
 class Bus:
@@ -284,6 +298,7 @@ async def run(query, device, speakers, entry_data=None):
     entry = Entry2(data)
     await init._handle(h, entry, {"query": query,
                                   "device": {"name": device}, "rid": "r" + query})
+    h.entry = entry
     return h
 
 
@@ -292,12 +307,26 @@ said = [c for c in h.services.calls if c[0].startswith("notify.")]
 paused = [c for c in h.services.calls if c[0] == "media_player.media_pause"]
 acted = [c for c in h.services.calls if c[0] == "climate.turn_on"]
 check("动作照常执行", bool(acted), h.services.calls)
-check("北卧没配对 → 不打断、不补句", not said and not paused, h.services.calls)
+check("北卧没勾 → 停的是北卧", bool(paused) and paused[0][1]["entity_id"] == SPK_NB,
+      h.services.calls)
+check("北卧没勾 → 补句走北卧的 play_text",
+      bool(said) and said[0][1]["entity_id"] == NOTIFY_NB, h.services.calls)
+check("客厅一句话都没动", not any(SPK in str(c[1]) for c in h.services.calls),
+      h.services.calls)
+
+# 两只都听到同一句：第二台只停嘴，不重复执行、不重复补句
+before = len(h.services.calls)
+asyncio.run(init._handle(h, h.entry, {"query": "打开北卧空调",
+                                      "device": {"name": "客厅音箱"}, "rid": "r-late"}))
+late = h.services.calls[before:]
+check("第二台同句 → 也只停嘴", any(c[0] == "media_player.media_pause" for c in late), late)
+check("第二台同句 → 不再执行动作", not any(c[0] == "climate.turn_on" for c in late), late)
+check("第二台同句 → 不再补一句", not any(c[0].startswith("notify.") for c in late), late)
 
 h = asyncio.run(run("打开北卧空调", "客厅音箱", [SPK]))
-said = [c for c in h.services.calls if c[0].startswith("notify.")]
 paused = [c for c in h.services.calls if c[0] == "media_player.media_pause"]
-check("客厅说话 → 停客厅（notify 无 play_text 时只停嘴）", bool(paused), h.services.calls)
+check("客厅说话 → 停客厅", bool(paused) and paused[0][1]["entity_id"] == SPK,
+      h.services.calls)
 
 h = asyncio.run(run("打开树干洗衣机", "客厅音箱", [SPK]))
 check("两台一样像 → 反问，且不执行", not any(

@@ -48,52 +48,70 @@ def _norm_query(text):
 
 
 def _pick_entity(hass, entity_ids, device_name):
-    """从多选里挑出「听到这句话的那台音箱」对应的实体。
+    """挑出「听到这句话的那台音箱」对应的 media_player。
 
-    名字对不上就返回 None —— 宁可不打断、不补句，也别在别的房间突然说话。
-    这一条在单台时同样成立：采集器报「北卧音箱」、设置里只配了「客厅音箱」，
-    以前会退化成「反正就这一台」，于是北卧答不上来的话，客厅莫名其妙「好的」。
+    两级：
+      ① 设置里选过、名字又对得上 → 用选的；
+      ② 设置里没有 → 在 HA 里按名字找（采集器采的那台通常已经接进 HA 了，
+         只是没在设置里勾——没必要逼用户再勾一遍）。
+
+    都找不到就返回 None —— 宁可不打断、不补句，也别在别的房间突然说话。
     """
     ids = [e for e in (entity_ids or []) if e]
-    if not ids:
-        return None
     want = control.norm_name(device_name)
-    if len(ids) == 1:
-        if not want:            # 老采集器不报设备名，只能认为是它
-            return ids[0]
-        if control.speaker_hit(hass, ids[0], want):
-            return ids[0]
-        _warn_unmapped(device_name)
-        return None
     if not want:
-        return None
+        # 0.3.x 的采集器不报设备名，只有一台时才敢认
+        return ids[0] if len(ids) == 1 else None
+
+    # ① 设置里选的
     exact = [e for e in ids if want in control.speaker_keys(hass, e)]
     if len(exact) == 1:
         return exact[0]
-    part = []
-    for eid in ids:
-        for key in control.speaker_keys(hass, eid):
-            if key and (key in want or want in key):
-                part.append((len(key), eid))
-    if part:
-        part.sort(reverse=True)
-        return part[0][1]
+    if not exact:
+        part = []
+        for eid in ids:
+            for key in control.speaker_keys(hass, eid):
+                if key and (key in want or want in key):
+                    part.append((len(key), eid))
+        if part:
+            part.sort(reverse=True)
+            return part[0][1]
+
+    # ② 设置里没选到 → 在 HA 里按名字找
+    found = control.find_speaker(hass, device_name)
+    if found:
+        _note_auto(found, device_name)
+        return found
+
     _warn_unmapped(device_name)
     return None
+
+
+_AUTO_LOGGED = set()      # 自动配对只提示一次，别每句话刷一遍
+
+
+def _note_auto(eid, device_name):
+    if (device_name, eid) in _AUTO_LOGGED:
+        return
+    _AUTO_LOGGED.add((device_name, eid))
+    _LOGGER.info(
+        "音箱「%s」没在设置里勾选，按名字自动配到 %s（停嘴、补句都用它）",
+        device_name, eid)
 
 
 _WARNED = set()      # 同一台没配对的音箱只唠叨一次，别把日志刷满
 
 
 def _warn_unmapped(device_name):
-    """提示一次：这台音箱在 HA 里没有对应的 media_player。"""
+    """提示一次：这台音箱在 HA 里也找不到对应的 media_player。"""
     if device_name in _WARNED:
         return
     _WARNED.add(device_name)
     _LOGGER.warning(
-        "音箱「%s」在 HA 里没有对应的 media_player：动作照常执行，但不会打断它、"
+        "音箱「%s」在 HA 里找不到同名的 media_player：动作照常执行，但不会打断它、"
         "也不会替它补一句（否则就会在别的房间说话）。想让它在 HA 里应声，"
-        "先把它接进 HA（能提供 media_player + notify…play_text 的集成）。",
+        "先把它接进 HA（能提供 media_player + notify…play_text 的集成），"
+        "或在设置里手动选一台。",
         device_name)
 
 

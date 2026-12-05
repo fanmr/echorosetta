@@ -6,12 +6,15 @@
   · 归属（米家 / 非米家）由界面决定，这里只读结果
 """
 
+import logging
 import re
 
 try:
     from .pinyin import PINYIN
 except ImportError:      # 单文件跑测试、或表没生成时退回纯字形比较
     PINYIN = {}
+
+_LOGGER = logging.getLogger(__name__)
 
 # 这些平台的实体认为是"米家的"，小爱自己能控，HA 不动
 # 分两档：确定是米家的，在配置界面里直接从「可接管实体」列表里排掉，用户不用自己筛；
@@ -511,6 +514,41 @@ def speaker_hit(hass, eid, want):
         if key and (key == want or key in want or want in key):
             return True
     return False
+
+
+def find_speaker(hass, device_name):
+    """在 HA 里按名字找这台音箱的 media_player。
+
+    不要求用户在设置里把每台音箱都勾一遍：采集器报「北卧音箱」，HA 里就有
+    一台叫「北卧音箱」的设备、下面挂着 media_player，那本来就是它。
+    只在**唯一**命中时返回 —— 两台都叫「小爱音箱」时宁可不应声，也不猜错房间。
+    """
+    want = norm_name(device_name)
+    if not want:
+        return None
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        reg = er.async_get(hass)
+        ids = [eid for eid in (getattr(reg, "entities", None) or {})
+               if str(eid).startswith("media_player.")]
+    except Exception as exc:      # noqa: BLE001 —— 查不到就当没有这台
+        _LOGGER.debug("遍历 media_player 失败: %s", exc)
+        return None
+
+    hits = []
+    for eid in ids:
+        try:
+            entry = reg.async_get(eid)
+        except Exception:      # noqa: BLE001
+            entry = None
+        if entry is not None and getattr(entry, "disabled_by", None):
+            continue          # 禁用的实体不该被当成能出声的那台
+        if speaker_hit(hass, eid, want):
+            hits.append(eid)
+    if len(hits) > 1:
+        _LOGGER.debug("「%s」对上多台 media_player（%s），不猜", device_name, hits)
+    return hits[0] if len(hits) == 1 else None
 
 
 def plan(domain, verb, value, state):

@@ -14,7 +14,7 @@ from .const import (
     DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS, aliases_text,
     entity_list, parse_aliases,
 )
-from .control import MI_HARD_PLATFORMS, norm_name, speaker_hit
+from .control import MI_HARD_PLATFORMS, find_speaker, norm_name, speaker_hit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -200,7 +200,10 @@ def _summary(hass, cur):
         if n_mi:
             head += "（其中米家 %d 台）" % n_mi
     parts = [head]
-    parts.append("音箱 %d 台" % len(speakers) if speakers else "还没选音箱")
+    if speakers:
+        parts.append("音箱 %d 台" % len(speakers))
+    else:
+        parts.append("音箱未选（按设备名自动配）")
     if confirm:
         parts.append("要二次确认 %d 台" % len(confirm))
     aliases = (cur or {}).get(CONF_ALIASES)
@@ -253,10 +256,15 @@ def _heard_text(hass, entry):
             ago = "%d 小时前" % (age // 3600)
         else:
             ago = "%d 天前" % (age // 86400)
-        if speakers and not any(speaker_hit(hass, s, norm_name(name)) for s in speakers):
-            rows.append("%s（%s，未配 media_player）" % (name, ago))
-        else:
+        if any(speaker_hit(hass, s, norm_name(name)) for s in speakers):
             rows.append("%s（%s）" % (name, ago))
+        else:
+            # 分两种说清楚：HA 里有、只是没勾（会自动用）；HA 里真没有（只能不应声）
+            auto = find_speaker(hass, name)
+            if auto:
+                rows.append("%s（%s，没勾，自动用 %s）" % (name, ago, auto))
+            else:
+                rows.append("%s（%s，HA 里没有同名 media_player）" % (name, ago))
     return "、".join(rows)
 
 
