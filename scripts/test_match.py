@@ -1,0 +1,315 @@
+"""名字匹配与音箱配对的回归测试：不装 HA，纯标准库 + 桩。
+
+用 NAS 上那套真实实体名和实测的 ASR 文本当用例 —— 小爱把「复式」听成「富士」、
+把「洗干」听成「树干」，这些都是踩过的坑，改匹配逻辑前先跑一遍。
+
+跑法：python scripts/test_match.py
+"""
+
+import asyncio
+import pathlib
+import sys
+import types
+
+# ---------- 桩：homeassistant ----------
+
+
+def mod(name, **attrs):
+    m = types.ModuleType(name)
+    for k, v in attrs.items():
+        setattr(m, k, v)
+    sys.modules[name] = m
+    return m
+
+
+class _Base:
+    pass
+
+
+class _Flow(_Base):
+    def __init_subclass__(cls, **kw):
+        super().__init_subclass__()
+
+
+mod("homeassistant")
+mod("homeassistant.core", HomeAssistant=_Base, ServiceCall=_Base, callback=lambda f: f)
+mod("homeassistant.config_entries", ConfigEntry=_Base, ConfigFlow=_Flow, OptionsFlow=_Flow)
+mod("homeassistant.components")
+mod("homeassistant.components.webhook",
+    async_register=lambda *a, **k: None,
+    async_unregister=lambda *a, **k: None,
+    async_generate_id=lambda: "wh")
+helpers = mod("homeassistant.helpers")
+mod("homeassistant.helpers.config_validation", string=str)
+mod("homeassistant.helpers.network", get_url=lambda *a, **k: "http://ha.local")
+
+
+class _Cfg:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+class _Selector:
+    def __init__(self, *a, **k):
+        pass
+
+
+mod("homeassistant.helpers.selector",
+    EntitySelector=_Selector, EntitySelectorConfig=_Cfg,
+    TextSelector=_Selector, TextSelectorConfig=_Cfg,
+    NumberSelector=_Selector, NumberSelectorConfig=_Cfg,
+    BooleanSelector=_Selector)
+
+# ---------- 假注册表 ----------
+
+
+class Entry:
+    def __init__(self, eid, name=None, area=None, device=None):
+        self.entity_id = eid
+        self.original_name = name
+        self.name = None
+        self.area_id = area
+        self.device_id = device
+        self.domain = eid.split(".", 1)[0]
+        self.disabled_by = None
+        self.platform = "demo"
+        self.entity_category = None
+
+
+class Area:
+    def __init__(self, name):
+        self.name = name
+
+
+class Dev:
+    def __init__(self, name):
+        self.name = name
+
+
+class Reg:
+    def __init__(self, items):
+        self._items = {x.entity_id: x for x in items}
+        self.entities = self._items
+
+    def async_get(self, eid):
+        return self._items.get(eid)
+
+
+class Hass:
+    def __init__(self, states, ents, areas=None, devs=None):
+        self.states = types.SimpleNamespace(get=lambda e: states.get(e))
+        self.data = {}
+        self.config = types.SimpleNamespace()
+        self._er = Reg(ents)
+        self._areas = {k: Area(v) for k, v in (areas or {}).items()}
+        self._devs = {k: Dev(v) for k, v in (devs or {}).items()}
+
+        class AR:
+            def async_get_area(_s, aid):
+                return hass._areas.get(aid)
+
+        class DR:
+            def async_get(_s, did):
+                return hass._devs.get(did)
+
+        class ER:
+            def async_get(_s, hass_):
+                return hass._er
+
+        mod("homeassistant.helpers.entity_registry", async_get=lambda h: hass._er)
+        mod("homeassistant.helpers.area_registry", async_get=lambda h: AR())
+        mod("homeassistant.helpers.device_registry", async_get=lambda h: DR())
+        helpers.entity_registry = sys.modules["homeassistant.helpers.entity_registry"]
+        helpers.area_registry = sys.modules["homeassistant.helpers.area_registry"]
+        helpers.device_registry = sys.modules["homeassistant.helpers.device_registry"]
+
+
+class State:
+    def __init__(self, eid, friendly, **attrs):
+        self.entity_id = eid
+        self.state = "off"
+        self.attributes = {"friendly_name": friendly, **attrs}
+
+
+# ---------- 真实实体（照 NAS 上的注册表抄） ----------
+VAC = "vacuum.sao_di_ji"
+AC = "climate.bei_wo_bei_wo_kong_diao"
+WASH_DRY = "switch.xi_gan_yi_ti_ji_dian_yuan"                     # 洗干一体机电源
+WASH_DRY_STOP = "switch.xi_gan_yi_ti_ji_qi_ting"                  # 洗干一体机启停
+DUPLEX = "switch.fu_shi_gun_tong_xi_yi_ji_xi_yi_ji_dian_yuan"     # 复式洗衣机电源
+DUPLEX_STOP = "switch.fu_shi_gun_tong_xi_yi_ji_qi_ting"           # 复式洗衣机启停
+SPK = "media_player.xiaomi_cn_1177303034_l17a"
+
+CANDIDATES = [VAC, AC, WASH_DRY, DUPLEX]
+
+ents = [
+    Entry(VAC, "扫地机", None, "d-vac"),
+    Entry(AC, "空调", "a-beiwo", "d-ac"),
+    Entry(WASH_DRY, "电源", "a-bath", "d-washdry"),
+    Entry(WASH_DRY_STOP, "启停", "a-bath", "d-washdry"),
+    Entry(DUPLEX, "主洗筒电源", "a-bath", "d-duplex"),
+    Entry(DUPLEX_STOP, "启停", "a-bath", "d-duplex"),
+    Entry(SPK, "音箱", "a-living", "d-spk"),
+]
+devs = {"d-vac": "扫地机", "d-ac": "空调", "d-washdry": "洗干一体机",
+        "d-duplex": "复式滚筒洗衣机", "d-spk": "客厅音箱"}
+areas = {"a-beiwo": "北卧", "a-bath": "卫生间", "a-living": "客厅"}
+
+states = {
+    VAC: State(VAC, "地宝", battery_level=80),
+    AC: State(AC, "空调", min_temp=16, max_temp=30, temperature=26, hvac_mode="off"),
+    WASH_DRY: State(WASH_DRY, "洗干一体机电源"),
+    WASH_DRY_STOP: State(WASH_DRY_STOP, "洗干一体机启停"),
+    DUPLEX: State(DUPLEX, "复式洗衣机电源"),
+    DUPLEX_STOP: State(DUPLEX, "复式洗衣机启停"),
+    SPK: State(SPK, "客厅音箱 音箱"),
+}
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "custom_components"))
+import importlib  # noqa: E402
+
+pkg = types.ModuleType("cc")
+pkg.__path__ = [str(ROOT / "custom_components" / "echorosetta")]
+sys.modules["cc"] = pkg
+control = importlib.import_module("cc.control")
+init = importlib.import_module("cc.__init__")
+
+hass = Hass(states, ents, areas, devs)
+
+ok, bad = [], []
+
+
+def check(label, cond, detail=""):
+    (ok if cond else bad).append(label)
+    print(("  ✓ " if cond else "  ✗ ") + label + ("" if cond else "  <<< " + str(detail)))
+
+
+print("\n== 名字匹配 ==")
+
+
+def m(text, cands=CANDIDATES, aliases=None):
+    eid, rivals = control.match_entity_ex(hass, text, cands, aliases)
+    return eid, [n for _, n in rivals]
+
+
+eid, rivals = m("打开富士洗衣机")
+check("「打开富士洗衣机」→ 复式洗衣机（富士=复式，同音）", eid == DUPLEX, (eid, rivals))
+
+eid, rivals = m("打开树干洗衣机")
+check("「打开树干洗衣机」两台一样像 → 反问", eid is None and len(rivals) == 2, (eid, rivals))
+
+eid, rivals = m("打开复式洗衣机")
+check("「打开复式洗衣机」→ 复式洗衣机", eid == DUPLEX, (eid, rivals))
+
+eid, rivals = m("打开洗衣机")
+check("「打开洗衣机」→ 复式洗衣机（名字里就有这个词）", eid == DUPLEX, (eid, rivals))
+
+eid, rivals = m("打开北卧空调")
+check("「打开北卧空调」→ 空调", eid == AC, (eid, rivals))
+
+eid, rivals = m("打开空调的", [AC])
+check("「打开空调的」→ 空调（去『的』）", eid == AC, (eid, rivals))
+
+eid, rivals = m("打开地宝")
+check("「打开地宝」→ 扫地机", eid == VAC, (eid, rivals))
+
+eid, rivals = m("打开洗干")
+check("「打开洗干」→ 洗干一体机", eid == WASH_DRY, (eid, rivals))
+
+eid, rivals = m("打开树筒", set(), None)  # 空候选
+check("没有候选 → 没结果", eid is None and not rivals, (eid, rivals))
+
+eid, rivals = m("今天天气怎么样")
+check("闲聊不认成设备", eid is None and not rivals, (eid, rivals))
+
+eid, rivals = m("打开洗干洗衣机")
+check("「打开洗干洗衣机」→ 洗干一体机", eid == WASH_DRY, (eid, rivals))
+
+# 同设备两实体（电源 / 启停）
+eid, rivals = m("打开复式洗衣机的启停", [DUPLEX, DUPLEX_STOP])
+check("同设备的电源/启停 → 说「启停」选启停", eid == DUPLEX_STOP, (eid, rivals))
+eid, rivals = m("打开复式洗衣机", [DUPLEX, DUPLEX_STOP])
+check("同设备的电源/启停 → 不说就选电源", eid == DUPLEX, (eid, rivals))
+
+# 别名
+eid, rivals = m("打开小复", CANDIDATES, {DUPLEX: ["小复", "洗衣机二号"]})
+check("别名优先认", eid == DUPLEX, (eid, rivals))
+
+print("\n== 音箱配对（跨房间不串台）==")
+pick = init._pick_entity
+check("北卧说话 + 只配了客厅 → 不吭声", pick(hass, [SPK], "北卧音箱") is None)
+check("客厅说话 + 只配了客厅 → 客厅", pick(hass, [SPK], "客厅音箱") == SPK)
+check("老采集器不报设备名 → 用那一台", pick(hass, [SPK], "") == SPK)
+check("没配音箱 → 不吭声", pick(hass, [], "客厅音箱") is None)
+
+print("\n== 端到端：北卧说话，客厅不该「好的」==")
+
+
+class Bus:
+    def __init__(self):
+        self.events = []
+
+    def async_fire(self, ev, data=None):
+        self.events.append((ev, data or {}))
+
+
+class Services:
+    def __init__(self):
+        self.calls = []
+
+    async def async_call(self, dom, svc, data=None, blocking=False):
+        self.calls.append((dom + "." + svc, data))
+
+
+class Entry2:
+    def __init__(self, data):
+        self.data = data
+        self.options = {}
+        self.entry_id = "e1"
+
+
+async def run(query, device, speakers, entry_data=None):
+    h = Hass(states, ents, areas, devs)
+    h.bus = Bus()
+    h.services = Services()
+
+    def create_task(coro):
+        return asyncio.ensure_future(coro)
+
+    h.async_create_task = create_task
+    data = {"entities": CANDIDATES, "speakers": speakers, "verify_delay": 0,
+            "confirm_entities": [], "enabled": True}
+    data.update(entry_data or {})
+    entry = Entry2(data)
+    await init._handle(h, entry, {"query": query,
+                                  "device": {"name": device}, "rid": "r" + query})
+    return h
+
+
+h = asyncio.run(run("打开北卧空调", "北卧音箱", [SPK]))
+said = [c for c in h.services.calls if c[0].startswith("notify.")]
+paused = [c for c in h.services.calls if c[0] == "media_player.media_pause"]
+acted = [c for c in h.services.calls if c[0] == "climate.turn_on"]
+check("动作照常执行", bool(acted), h.services.calls)
+check("北卧没配对 → 不打断、不补句", not said and not paused, h.services.calls)
+
+h = asyncio.run(run("打开北卧空调", "客厅音箱", [SPK]))
+said = [c for c in h.services.calls if c[0].startswith("notify.")]
+paused = [c for c in h.services.calls if c[0] == "media_player.media_pause"]
+check("客厅说话 → 停客厅（notify 无 play_text 时只停嘴）", bool(paused), h.services.calls)
+
+h = asyncio.run(run("打开树干洗衣机", "客厅音箱", [SPK]))
+check("两台一样像 → 反问，且不执行", not any(
+    c[0].startswith("switch.") for c in h.services.calls), h.services.calls)
+check("反问后 8 秒内另一台同句只停嘴（不再问一遍）",
+      bool((h.data.get("echorosetta") or {}).get("e1", {}).get("recent_queries")), h.data)
+
+h = asyncio.run(run("打开洗干", "客厅音箱", [SPK], {"confirm_entities": [WASH_DRY]}))
+pend = (h.data.get("echorosetta") or {}).get("e1", {}).get("pending")
+check("二次确认仍然生效（洗干 → 先问）", bool(pend), h.data)
+
+print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
+if bad:
+    print("失败：", bad)
+    sys.exit(1)

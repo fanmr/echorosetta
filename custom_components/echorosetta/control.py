@@ -8,6 +8,11 @@
 
 import re
 
+try:
+    from .pinyin import PINYIN
+except ImportError:      # 单文件跑测试、或表没生成时退回纯字形比较
+    PINYIN = {}
+
 # 这些平台的实体认为是"米家的"，小爱自己能控，HA 不动
 # 分两档：确定是米家的，在配置界面里直接从「可接管实体」列表里排掉，用户不用自己筛；
 # switch_as_x 只是 Switch as X 包装器，包着米家插座的居多、也可能包别的东西，留着让用户复核
@@ -208,36 +213,304 @@ def extract_verb(text, domain=None):
     return _generic_verb(t)
 
 
-def match_entity(hass, text, candidates):
-    """在候选实体里找被提到的那个。
+# ---------------- 名字匹配 ----------------
+#
+# 小爱的 ASR 很少一字不差：实测把「复式」听成「富士」（fushi）、「洗干」听成
+# 「树干」，设备名「复式洗衣机电源」就再也匹配不上，用户说半天没反应。
+# 所以匹配分四档，从硬到软：
+#   ① 完全一样            v == q
+#   ② 整串名字出现在口令里  v in q      「打开北卧空调」
+#   ③ 口令里的名字出现在实体名里 q in v  「打开洗衣机」→「复式滚筒洗衣机」
+#   ④ 字形/拼音相似        同音字也算一样  「富士洗衣机」→「复式洗衣机电源」
+# ④ 只在「明显领先第二名」时才用 —— 宁可反问一句，也别开错设备。
 
-    同时用「friendly_name」和「区域名 + friendly_name」两种叫法，
-    最长匹配优先 —— 家里十几条「灯带」时，说「客厅灯带」才能区分开。
+_NAME_PUNCT = re.compile(r"[\s\-_·:：()（）\[\]【】/，,。.、！!？?~～\"'“”‘’的]+")
+
+# 口令里的动作词：比较「叫的是哪台设备」时先剥掉，「打开」不参与相似度
+_ACTION_NOISE = ("请帮我", "帮我", "麻烦", "小爱同学", "小爱", "给我", "一下", "把", "请",
+                 "打开", "开启", "启动", "关掉", "关闭", "关上", "停止", "暂停", "继续",
+                 "调到", "调成", "设置", "设为", "设成")
+
+# 念名字时不必带上的尾巴：「复式洗衣机电源」念作「复式洗衣机」
+_SPEAK_TAIL = ("电源", "开关", "插座", "插头")
+
+SOFT_MIN = 0.6        # 字形/拼音相似度低于这个不认
+SOFT_MARGIN = 0.05    # 用「相似」结果时，必须比第二名高出这么多
+HARD_SCORE = 0.9      # 完全命中 / 整串包含的分数下限，比它高就算「硬匹配」
+ACCEPT_MIN = 0.7      # 连这个都不到就当没提设备
+
+
+def _flat(text):
+    """去标点空白、转小写 —— 只留字，标点差异不该影响匹配。"""
+    return _NAME_PUNCT.sub("", str(text or "")).lower()
+
+
+def _core(text):
+    """口令的「设备名部分」：剥掉动作词和语气词。"""
+    q = _flat(text)
+    for w in _ACTION_NOISE:
+        q = q.replace(w, "")
+    return q.strip("吧啊呀呢嘛哦啦")
+
+
+def _same_char(a, b):
+    """同字，或同音（多音字任一读音相同）。"""
+    if a == b:
+        return True
+    pa, pb = PINYIN.get(a), PINYIN.get(b)
+    return bool(pa and pb and set(pa) & set(pb))
+
+
+def _lcs(a, b):
+    """最长公共子序列长度，同音字算相等（顺序仍然要对）。"""
+    if not a or not b:
+        return 0
+    prev = [0] * (len(b) + 1)
+    for ca in a:
+        cur = [0]
+        for j, cb in enumerate(b, 1):
+            if _same_char(ca, cb):
+                cur.append(prev[j - 1] + 1)
+            else:
+                cur.append(max(prev[j], cur[j - 1]))
+        prev = cur
+    return prev[-1]
+
+
+def _similar(a, b):
+    """0~1：同音且同序的比例为主，字都出现过的比例为辅。
+
+    ASR 出错有两种：同音换字（复式→富士，顺序没乱）和多字错字（洗干→树干，
+    顺序会乱）。前者靠「同序」抓住，后者只能看「字重合」，所以给同序更高权重。
+    """
+    if not a or not b:
+        return 0.0
+    order = _lcs(a, b) / len(a)
+    bag = len(set(a) & set(b)) / len(set(a))
+    return 0.7 * order + 0.3 * bag
+
+
+def _looks(hass, eid, aliases=None):
+    """一个实体能被怎么叫：[(叫法, 能不能用「相似」算法)]。
+
+    「区域 + 名字」（卫生间洗干一体机电源）只参与整串包含，不参与相似度 ——
+    否则「打开卫生间的灯」这类句子会和卫生间里所有长名字糊在一起。
     """
     from homeassistant.helpers import area_registry as ar
+    from homeassistant.helpers import device_registry as dr
     from homeassistant.helpers import entity_registry as er
 
-    t = normalize(text)
-    ent_reg = er.async_get(hass)
-    area_reg = ar.async_get(hass)
+    try:
+        entry = er.async_get(hass).async_get(eid)
+    except Exception:      # noqa: BLE001
+        entry = None
 
-    best, best_len = None, 0
-    for eid in candidates:
-        state = hass.states.get(eid)
-        name = ((state.attributes.get("friendly_name") if state else "") or "").replace(" ", "")
-        names = {name} if name else set()
-        entry = ent_reg.async_get(eid)
-        if entry and getattr(entry, "area_id", None):
-            area = area_reg.async_get_area(entry.area_id)
-            if area and area.name:
-                names.add(area.name.replace(" ", "") + name)
-            # 实体号里也可能带房间（ke_ting_...），让「区域名」单独也能指代
-            if area and area.name:
-                names.add(area.name.replace(" ", ""))
-        for cand in names:
-            if cand and len(cand) >= 2 and cand in t and len(cand) > best_len:
-                best, best_len = eid, len(cand)
-    return best
+    state = hass.states.get(eid)
+    name = _flat((state.attributes.get("friendly_name") if state else "")
+                 or (entry.original_name if entry else "")
+                 or eid.split(".", 1)[-1])
+
+    area = ""
+    if entry is not None and getattr(entry, "area_id", None):
+        try:
+            a = ar.async_get(hass).async_get_area(entry.area_id)
+            area = _flat(a.name if a and a.name else "")
+        except Exception:      # noqa: BLE001
+            area = ""
+
+    # 设备名往往才是用户嘴里的叫法：「复式滚筒洗衣机」vs 实体名「复式洗衣机电源」
+    dev = ""
+    if entry is not None and getattr(entry, "device_id", None):
+        try:
+            d = dr.async_get(hass).async_get(entry.device_id)
+            dev = _flat(d.name if d and d.name else "")
+        except Exception:      # noqa: BLE001
+            dev = ""
+
+    out = []
+
+    def add(value, soft=True):
+        if value and len(value) >= 2 and (value, soft) not in out:
+            out.append((value, soft))
+
+    for base in (name, area + name):
+        soft = base == name
+        add(base, soft)
+        for tail in _SPEAK_TAIL:      # 「…电源」去掉尾巴再存一份
+            if base.endswith(tail) and len(base) > len(tail) + 1:
+                add(base[: -len(tail)], soft)
+    for base in (dev, area + dev):
+        add(base, base == dev)
+    for alias in (aliases or {}).get(eid) or []:
+        add(_flat(alias), True)
+    return out
+
+
+def _name_score(q, core, variant, soft=True):
+    """这句话有多大把握是在叫这个名字（0~1）。"""
+    if not variant or len(variant) < 2:
+        return 0.0
+    if variant == q:
+        return 1.0
+    if variant in q:                 # 名字完整出现在口令里，越长越可信
+        return round(0.95 + min(len(variant), 20) / 500.0, 3)
+    if len(q) >= 2 and q in variant:  # 口令里只说了简称
+        return round(0.90 + min(len(q), 20) / 500.0, 3)
+    # 「洗干」→「洗干一体机」：只说了名字的开头/结尾，也是明确的指代
+    if len(core) >= 2 and (variant.startswith(core) or variant.endswith(core)):
+        return round(0.90 + min(len(core), 20) / 500.0, 3)
+    if soft and len(core) >= 3:
+        r = _similar(core, variant)
+        if r >= SOFT_MIN:
+            return round(0.55 + 0.4 * r, 3)
+    return 0.0
+
+
+def device_label(hass, eid):
+    """念给用户听的名字：优先设备名，没有再退回实体名。
+
+    有些集成拿序列号当设备名（gree 的 `b0e4aaec`），念出来用户根本听不懂，
+    所以只在设备名是中文时才用它。
+    """
+    try:
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import entity_registry as er
+
+        entry = er.async_get(hass).async_get(eid)
+        if entry is not None and getattr(entry, "device_id", None):
+            d = dr.async_get(hass).async_get(entry.device_id)
+            if d is not None and d.name and any("\u4e00" <= ch <= "\u9fff" for ch in d.name):
+                return str(d.name)
+    except Exception:      # noqa: BLE001
+        pass
+    return display_name(hass, eid)
+
+
+def display_name(hass, eid):
+    """念出来的实体名：「复式洗衣机电源」→「复式洗衣机」。"""
+    state = hass.states.get(eid)
+    name = str((state.attributes.get("friendly_name") if state else "") or eid)
+    name = name.replace(" ", "")
+    for tail in _SPEAK_TAIL:
+        if name.endswith(tail) and len(name) > len(tail) + 1:
+            name = name[: -len(tail)]
+            break
+    return name
+
+
+def _role_rank(hass, eid, q):
+    """同一台设备上并列时选哪个：说「启停」就选启停，默认选电源。"""
+    name = _flat(display_name(hass, eid))
+    wants_start = any(w in q for w in ("启停", "启动", "开始", "运行"))
+    if wants_start:
+        return 1 if name.endswith("启停") or "启停" in name else 0
+    return 0 if "启停" in name else 1
+
+
+def match_entity_ex(hass, text, candidates, aliases=None):
+    """在候选实体里找被提到的那个。
+
+    返回 `(entity_id, 并列的候选)`：
+      · 找到 → `(eid, [])`
+      · 有几个一样像 → `(None, [(eid, 名字), ...])`，调用方可以反问一句
+      · 没提到任何设备 → `(None, [])`
+    """
+    q = _flat(text)
+    core = _core(text)
+    if not q:
+        return None, []
+
+    rows = []
+    for eid in candidates or []:
+        score = max((_name_score(q, core, v, soft) for v, soft in _looks(hass, eid, aliases)),
+                    default=0.0)
+        if score > 0:
+            rows.append((score, eid))
+    if not rows:
+        return None, []
+    rows.sort(key=lambda r: (-r[0], len(r[1])))
+
+    top = rows[0][0]
+    if top < ACCEPT_MIN:
+        return None, []
+    margin = 0.001 if top >= HARD_SCORE else SOFT_MARGIN
+    near = [(s, e) for s, e in rows if s >= top - margin]
+
+    if len(near) == 1:
+        return near[0][1], []
+
+    # 同一台设备上的两个实体（电源 / 启停）不算歧义，按说的词挑一个
+    dev_ids = set()
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        reg = er.async_get(hass)
+        for _, e in near:
+            entry = reg.async_get(e)
+            dev_ids.add(getattr(entry, "device_id", None))
+    except Exception:      # noqa: BLE001
+        dev_ids = set()
+    if len(dev_ids) == 1 and None not in dev_ids:
+        near.sort(key=lambda r: _role_rank(hass, r[1], q), reverse=True)
+        return near[0][1], []
+
+    return None, [(e, device_label(hass, e)) for _, e in near]
+
+
+def match_entity(hass, text, candidates, aliases=None):
+    """老接口：只要结果，不要歧义信息。"""
+    return match_entity_ex(hass, text, candidates, aliases)[0]
+
+
+# ---------------- 音箱名字 ----------------
+#
+# 采集器报的是米家设备名（「北卧音箱」），HA 里是 media_player 的实体名 +
+# 它挂的那台设备名。两边对不上就不能拿另一台的嘴去说话 —— 实测的
+# 「对北卧说话、客厅回好的」就是这么来的。
+
+# 实体名里常带的尾巴：「客厅音箱 播报」「… Play Text」
+_SPEAKER_NOISE = ("playtext", "texttospeech", "tts", "语音播报", "播报", "语音")
+
+
+def norm_name(value):
+    """去空格标点、削掉「播报/TTS」这类尾巴，用来比「是不是同一台音箱」。"""
+    s = re.sub(r"[\s\-_·:：()（）\[\]【】/]+", "", str(value or "")).lower()
+    for noise in _SPEAKER_NOISE:
+        if s.endswith(noise) and len(s) > len(noise):
+            s = s[: -len(noise)]
+    return s
+
+
+def speaker_keys(hass, eid):
+    """这台 media_player 能被怎么称呼：实体名 + 它挂的那台设备的名字。"""
+    names = set()
+    state = hass.states.get(eid)
+    raw = (state.attributes.get("friendly_name") if state else "") or ""
+    if raw:
+        names.add(norm_name(raw))
+    try:
+        from homeassistant.helpers import device_registry as dr
+        from homeassistant.helpers import entity_registry as er
+
+        entry = er.async_get(hass).async_get(eid)
+        if entry is not None and getattr(entry, "device_id", None):
+            dev = dr.async_get(hass).async_get(entry.device_id)
+            if dev is not None and dev.name:
+                names.add(norm_name(dev.name))
+    except Exception:      # noqa: BLE001 —— 注册表读不到不影响执行
+        pass
+    names.discard("")
+    return names
+
+
+def speaker_hit(hass, eid, want):
+    """采集器说的这台，和这个 media_player 是不是同一台音箱。"""
+    if not want:
+        return False
+    for key in speaker_keys(hass, eid):
+        if key and (key == want or key in want or want in key):
+            return True
+    return False
 
 
 def plan(domain, verb, value, state):

@@ -1,7 +1,7 @@
 {
   "domain": "echorosetta",
   "name": "EchoRosetta",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "documentation": "https://github.com/fanmr/echorosetta",
   "issue_tracker": "https://github.com/fanmr/echorosetta/issues",
   "requirements": [],

@@ -9,11 +9,12 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_SPEAKER,
-    CONF_SPEAKERS, CONF_VERIFY, CONF_WEBHOOK_ID, CONF_WEBHOOK_URL, DEFAULT_NAME,
-    DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS, entity_list,
+    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
+    CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, CONF_WEBHOOK_ID, CONF_WEBHOOK_URL,
+    DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS, aliases_text,
+    entity_list, parse_aliases,
 )
-from .control import MI_HARD_PLATFORMS
+from .control import MI_HARD_PLATFORMS, norm_name, speaker_hit
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -155,6 +156,8 @@ def _base_schema(hass, cur=None):
         vol.Optional(CONF_SPEAKERS, default=speakers or vol.UNDEFINED):
             selector.EntitySelector(selector.EntitySelectorConfig(
                 multiple=True, domain="media_player")),
+        vol.Optional(CONF_ALIASES, default=aliases_text(cur.get(CONF_ALIASES))):
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
         vol.Optional(CONF_VERIFY,
                      default=cur.get(CONF_VERIFY, DEFAULT_VERIFY)):
             selector.NumberSelector(selector.NumberSelectorConfig(
@@ -165,6 +168,16 @@ def _base_schema(hass, cur=None):
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })
+
+
+def _clean(user_input):
+    """把表单提交值整理成落库格式：别名文本 → dict，webhook 展示字段丢掉。"""
+    data = dict(user_input or {})
+    if CONF_ALIASES in data:
+        data[CONF_ALIASES] = parse_aliases(data[CONF_ALIASES])
+    for key in (CONF_WEBHOOK_URL, CONF_WEBHOOK_ID):
+        data.pop(key, None)
+    return data
 
 
 def _menu_options(hass):
@@ -190,6 +203,9 @@ def _summary(hass, cur):
     parts.append("音箱 %d 台" % len(speakers) if speakers else "还没选音箱")
     if confirm:
         parts.append("要二次确认 %d 台" % len(confirm))
+    aliases = (cur or {}).get(CONF_ALIASES)
+    if isinstance(aliases, dict) and aliases:
+        parts.append("别名 %d 条" % len(aliases))
     return " · ".join(parts)
 
 
@@ -209,7 +225,11 @@ def _mi_pick_schema(mi_ids, default):
 
 
 def _heard_text(hass, entry):
-    """采集器最近上报过哪些音箱 —— 显示出来，用户才知道该选哪一台。"""
+    """采集器最近上报过哪些音箱 —— 显示出来，用户才知道该选哪一台。
+
+    没配上 media_player 的音箱会单独标出来：那台只会照小爱自己的剧本说话，
+    集成既停不住它、也没法替它补一句。
+    """
     import time as _time
 
     try:
@@ -219,6 +239,8 @@ def _heard_text(hass, entry):
         heard = {}
     if not isinstance(heard, dict) or not heard:
         return "还没收到过（先把 Webhook 地址填进采集器，再对音箱说一句话）"
+    cur = {**(entry.data or {}), **(entry.options or {})}
+    speakers = entity_list(cur, CONF_SPEAKERS, CONF_SPEAKER)
     now = _time.time()
     rows = []
     for name, ts in sorted(heard.items(), key=lambda kv: -float(kv[1] or 0))[:5]:
@@ -231,7 +253,10 @@ def _heard_text(hass, entry):
             ago = "%d 小时前" % (age // 3600)
         else:
             ago = "%d 天前" % (age // 86400)
-        rows.append("%s（%s）" % (name, ago))
+        if speakers and not any(speaker_hit(hass, s, norm_name(name)) for s in speakers):
+            rows.append("%s（%s，未配 media_player）" % (name, ago))
+        else:
+            rows.append("%s（%s）" % (name, ago))
     return "、".join(rows)
 
 
@@ -256,7 +281,7 @@ class EchoRosettaConfigFlow(ConfigFlow, domain=DOMAIN):
 
     async def async_step_edit(self, user_input=None):
         if user_input is not None:
-            self._data = {**self._data, **user_input}
+            self._data = {**self._data, **_clean(user_input)}
             return await self.async_step_user()      # 回菜单，接着挑米家或直接存
         return self.async_show_form(
             step_id="edit",
@@ -310,8 +335,7 @@ class EchoRosettaOptionsFlow(OptionsFlow):
     async def async_step_edit(self, user_input=None):
         if user_input is not None:
             # 顶部 webhook 那两个字段只是展示，改了也不落库（id 由 HA 生成）
-            self._data = {k: v for k, v in user_input.items()
-                          if k not in (CONF_WEBHOOK_URL, CONF_WEBHOOK_ID)}
+            self._data = _clean(user_input)
             return await self.async_step_init()
         schema = {**_webhook_fields(self.hass, self.config_entry),
                   **_base_schema(self.hass, self._current()).schema}

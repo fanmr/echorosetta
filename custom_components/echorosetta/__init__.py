@@ -14,8 +14,8 @@ from homeassistant.helpers import config_validation as cv
 
 from . import control
 from .const import (
-    CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES, CONF_SPEAKER,
-    CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN, entity_list,
+    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
+    CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN, entity_list,
 )
 
 # 二次确认：这些词算「同意执行」
@@ -29,9 +29,6 @@ _LOGGER = logging.getLogger(__name__)
 SERVICE_SIMULATE = "simulate"
 
 SIMULATE_SCHEMA = vol.Schema({vol.Required("query"): cv.string})
-
-# 实体名里常带的尾巴：「客厅音箱 播报」「… Play Text」
-_NAME_NOISE = ("playtext", "texttospeech", "tts", "语音播报", "播报", "语音")
 
 # 同一句话在两台音箱上的 ASR 结果，常差在标点、空白和「吧/啊」这类语气词上
 _QUERY_PUNCT = re.compile(r"[\s，,。.、！!？?：:；;~～\"'“”‘’()（）\[\]【】\-—_/]+")
@@ -50,47 +47,54 @@ def _norm_query(text):
     return s
 
 
-def _norm_name(value):
-    s = re.sub(r"[\s\-_·:：()（）\[\]【】/]+", "", str(value or "")).lower()
-    for noise in _NAME_NOISE:
-        if s.endswith(noise) and len(s) > len(noise):
-            s = s[: -len(noise)]
-    return s
-
-
 def _pick_entity(hass, entity_ids, device_name):
     """从多选里挑出「听到这句话的那台音箱」对应的实体。
 
-    单台直接用（和 0.3.x 行为一致）；多台按名字匹配 —— 米家里的设备名
-    通常与 HA 实体名一致。匹配不上返回 None：宁可不打断、不补句，
-    也别在别的房间突然说话。
+    名字对不上就返回 None —— 宁可不打断、不补句，也别在别的房间突然说话。
+    这一条在单台时同样成立：采集器报「北卧音箱」、设置里只配了「客厅音箱」，
+    以前会退化成「反正就这一台」，于是北卧答不上来的话，客厅莫名其妙「好的」。
     """
     ids = [e for e in (entity_ids or []) if e]
     if not ids:
         return None
+    want = control.norm_name(device_name)
     if len(ids) == 1:
-        return ids[0]
-    want = _norm_name(device_name)
+        if not want:            # 老采集器不报设备名，只能认为是它
+            return ids[0]
+        if control.speaker_hit(hass, ids[0], want):
+            return ids[0]
+        _warn_unmapped(device_name)
+        return None
     if not want:
         return None
-    exact, part = [], []
-    for eid in ids:
-        state = hass.states.get(eid)
-        raw = (state.attributes.get("friendly_name") if state else "") or eid.split(".", 1)[-1]
-        got = _norm_name(raw)
-        if not got:
-            continue
-        if got == want:
-            exact.append(eid)
-        elif want in got or got in want:
-            part.append((len(got), eid))
+    exact = [e for e in ids if want in control.speaker_keys(hass, e)]
     if len(exact) == 1:
         return exact[0]
+    part = []
+    for eid in ids:
+        for key in control.speaker_keys(hass, eid):
+            if key and (key in want or want in key):
+                part.append((len(key), eid))
     if part:
         part.sort(reverse=True)
         return part[0][1]
-    _LOGGER.debug("没有与音箱「%s」同名的实体，跳过打断/补句", device_name)
+    _warn_unmapped(device_name)
     return None
+
+
+_WARNED = set()      # 同一台没配对的音箱只唠叨一次，别把日志刷满
+
+
+def _warn_unmapped(device_name):
+    """提示一次：这台音箱在 HA 里没有对应的 media_player。"""
+    if device_name in _WARNED:
+        return
+    _WARNED.add(device_name)
+    _LOGGER.warning(
+        "音箱「%s」在 HA 里没有对应的 media_player：动作照常执行，但不会打断它、"
+        "也不会替它补一句（否则就会在别的房间说话）。想让它在 HA 里应声，"
+        "先把它接进 HA（能提供 media_player + notify…play_text 的集成）。",
+        device_name)
 
 
 def _notify_for(hass, speaker):
@@ -273,8 +277,22 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     # 先认设备、再解析动作：动作的含义依赖设备域
     # （「暖一点」对灯是色温、对空调是温度；「调到 50」对灯是亮度、对空调是温度）
-    entity_id = control.match_entity(hass, query, candidates)
+    aliases = opts.get(CONF_ALIASES)
+    if not isinstance(aliases, dict):      # 手改过 entry、或旧配置里不是 dict
+        aliases = {}
+    entity_id, rivals = control.match_entity_ex(hass, query, candidates, aliases)
     if not entity_id:
+        if rivals:
+            # 有几个一样像（比如「打开洗衣机」，家里两台都叫洗衣机）：
+            # 不猜，反问一句。这句话同样算「已被接管」，另一台音箱只停嘴，
+            # 否则两台会同时问「是哪个洗衣机」。
+            _remember(info, key, now)
+            names = [name for _, name in rivals[:3]]
+            await _hush_and_say(hass, speaker, notify, _ask_text(names))
+            hass.bus.async_fire("echorosetta_skipped", {
+                "query": query, "device": dev, "reason": "ambiguous",
+                "options": names, "speaker": speaker})
+            return
         hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": "no_device"})
         return
 
@@ -306,17 +324,13 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     # 记下「这一句已经被接管」—— 8 秒内再来同句（另一台也听到了）只停嘴。
     # 放在动作之前：两台记录相隔 1~2 秒，先占位才拦得住。
-    if key:
-        recent[key] = now
-        if len(recent) > 20:      # 顺手清掉过期的，避免无限增长
-            recent = {k: v for k, v in recent.items() if now - v <= DEDUPE_WINDOW}
-        info["recent_queries"] = recent
+    _remember(info, key, now)
 
     # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
     if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
         info["pending"] = {"entity_id": entity_id, "ts": time.time(),
                            "speaker": speaker, "notify": notify}
-        name = (state.attributes.get("friendly_name") or entity_id)
+        name = control.display_name(hass, entity_id)
         await _hush_and_say(hass, speaker, notify, "确定要启动%s吗，回一句好的" % name)
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "need_confirm"})
@@ -341,7 +355,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     hass.bus.async_fire("echorosetta_action", {
         "query": query, "entity_id": entity_id, "service": service,
-        "data": extra, "verb": verb,
+        "data": extra, "verb": verb, "device": dev, "speaker": speaker,
     })
 
     delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
@@ -366,6 +380,29 @@ async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, del
     if not ok:
         _LOGGER.warning("%s 执行 %s 后 %.1f 秒状态未变化，可能设备没响应",
                         entity_id, service, delay)
+
+
+def _remember(info, key, now):
+    """记下「这一句已被接管」，另一台音箱 8 秒内说同一句就只停嘴。"""
+    if not key:
+        return
+    recent = dict(info.get("recent_queries") or {})
+    recent[key] = now
+    if len(recent) > 20:      # 顺手清掉过期的，避免无限增长
+        recent = {k: v for k, v in recent.items() if now - v <= DEDUPE_WINDOW}
+    info["recent_queries"] = recent
+
+
+def _ask_text(names):
+    """「有几个一样像」时反问的那句话。"""
+    names = [n for n in names if n]
+    if len(names) == 1:
+        return "是要%s吗？" % names[0]
+    if len(names) == 2:
+        return "要%s，还是%s？" % (names[0], names[1])
+    if names:
+        return "是%s，还是%s？" % ("、".join(names[:-1]), names[-1])
+    return ""
 
 
 async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str) -> None:
