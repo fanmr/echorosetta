@@ -360,6 +360,61 @@ h = asyncio.run(run("打开洗干", "客厅音箱", [SPK], {"confirm_entities": 
 pend = (h.data.get("echorosetta") or {}).get("e1", {}).get("pending")
 check("二次确认仍然生效（洗干 → 先问）", bool(pend), h.data)
 
+print("\n== 二次确认：小爱只记「有意图的话」==")
+
+
+async def seq(pairs, entry_data=None):
+    """同一台 HA 里连着喂几句话：pending 要跨句才测得出来。"""
+    h = Hass(states, ents, areas, devs)
+    h.bus = Bus()
+    h.services = Services()
+    h.async_create_task = lambda coro: asyncio.ensure_future(coro)
+    data = {"entities": CANDIDATES, "speakers": [SPK], "verify_delay": 0,
+            "confirm_entities": [WASH_DRY, DUPLEX], "enabled": True}
+    data.update(entry_data or {})
+    entry = Entry2(data)
+    for i, (q, dev) in enumerate(pairs):
+        await init._handle(h, entry, {"query": q, "device": {"name": dev}, "rid": "x%d" % i})
+    h.entry = entry
+    return h
+
+
+def acts(h):
+    return [c[0] for c in h.services.calls if c[0].startswith("switch.")]
+
+
+def pend_of(h):
+    return (h.data.get("echorosetta") or {}).get("e1", {}).get("pending")
+
+
+# 北卧不支持连续对话：用户必须再喊一次唤醒词。小爱会把「小爱同学」单独记一条
+# （实测答案「嗯，你说」），这条以前一到就把 pending 清了，接着说的原话没人接。
+h = asyncio.run(seq([("打开洗干", "北卧音箱"),
+                     ("小爱同学", "北卧音箱"),
+                     ("打开洗干", "北卧音箱")]))
+check("喊唤醒词没把待确认作废", bool(acts(h)), acts(h))
+check("再说一遍原话就执行", len(acts(h)) >= 1, acts(h))
+
+# 支持连续对话的音箱：直接答「好的」也认（小爱偶尔会把它记下来）
+h = asyncio.run(seq([("打开洗干", "客厅音箱"), ("好的", "客厅音箱")]))
+check("「好的」也能确认", bool(acts(h)), acts(h))
+
+# 另一台也听到了同一句 —— 那是回声，不能当成第二次确认
+h = asyncio.run(seq([("打开洗干", "客厅音箱"), ("打开洗干", "北卧音箱")]))
+check("另一台的同句不算确认", not acts(h), acts(h))
+check("另一台的同句也不清 pending", bool(pend_of(h)), pend_of(h))
+
+# 换了措辞、还是同一台设备同一个动作 → 算同意
+h = asyncio.run(seq([("打开富士洗衣机", "客厅音箱"), ("打开复式洗衣机", "客厅音箱")]))
+check("换措辞重复同一动作也能确认", bool(acts(h)), (acts(h), pend_of(h)))
+
+# 换了别的设备 → 之前那条作废，之后一句「好的」不能把洗衣机启动起来
+h = asyncio.run(seq([("打开洗干", "客厅音箱"),
+                     ("打开北卧空调", "客厅音箱"),
+                     ("好的", "客厅音箱")]))
+check("换指令后 pending 作废", not pend_of(h), pend_of(h))
+check("之后一句「好的」不会启动洗衣机", not acts(h), acts(h))
+
 print("\n== 配置保存：提交即落库 ==")
 
 

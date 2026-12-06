@@ -18,9 +18,16 @@ from .const import (
     CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN, entity_list,
 )
 
-# 二次确认：这些词算「同意执行」
-CONFIRM_WORDS = ("好的", "好", "确定", "确认", "是的", "可以", "行", "启动", "开吧", "确认启动")
-CONFIRM_TTL = 60      # 秒
+# 二次确认：这些词算「同意执行」（比对前先去标点、空白和尾部语气词）
+CONFIRM_WORDS = ("好的", "好", "好呀", "好吧", "确定", "确认", "是的", "是", "对",
+                 "可以", "行", "嗯", "启动", "开始", "开吧", "执行", "确定启动")
+CONFIRM_TTL = 60      # 秒：这么久还没答，就当没这回事
+
+# 只喊唤醒词的记录。小爱会为它单独记一条（实测答案是「嗯，你说」「在的」），
+# 它既不是指令，也**不该把刚问出去的「确定要启动 X 吗」作废**——不支持连续
+# 对话的音箱（北卧 L05C，硬件 L05C 回「目前暂不支持该功能」）恰恰要用户再喊
+# 一次唤醒词才能接话，以前这一条一到就把 pending 清了。
+WAKE_WORDS = ("小爱", "小爱同学", "小爱小爱", "小爱音箱", "小爱同学小爱同学")
 DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
 RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
 
@@ -265,29 +272,54 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     # 它的 play_text 按 device_id 自动配对。配不到就只停嘴、不补句。
     notify = _notify_for(hass, speaker)
 
-    # ③ 同句去重（拦）：这一句刚被接管过，说明别的音箱也听到了。
+    key = _norm_query(query)
+
+    # ⓪ 只喊了一声唤醒词：小爱单独记一条「小爱同学」（答案「嗯，你说」）。
+    #    它不接管、也不作废 pending —— 不支持连续对话的音箱要靠它接话。
+    if not key or key in WAKE_WORDS:
+        return
+
+    # ① 上一条是「确定要启动 X 吗」，这句可能是答复。
+    #    三种认法，从稳到松：
+    #      · 原话重复（同一台音箱）—— 主路径：小爱的对话记录只收有意图的话，
+    #        光说「好的」多半压根不进记录（实测记录里一句「好的」都没有），
+    #        但「打开富士洗衣机」一定记；
+    #      · 同意词「好的/确定/行」—— 小爱偶尔也记，记了就认；
+    #      · 同一台设备、同一个动作再说一遍（换了措辞）—— 见下面匹配之后的判断。
+    pend = info.get("pending")
+    if pend:
+        if now - float(pend.get("ts") or 0) > CONFIRM_TTL:
+            info["pending"] = None
+            pend = None
+        else:
+            hit = key in CONFIRM_WORDS
+            if not hit and key == pend.get("key"):
+                # 只认同台音箱重复：另一台说同一句是「两台都听到了」的回声，
+                # 交给下面的去重处理，否则一次口令会被当成两次确认。
+                hit = not pend.get("speaker") or speaker == pend.get("speaker")
+            if hit:
+                info["pending"] = None
+                await _run_confirmed(hass, opts, pend, info)
+                return
+            # 既不像答复、也不是原话 —— 先留着，可能只是「小爱同学」「暂停播放」
+            # 这类噪声。真匹配到别的设备时再作废（见下），免得 60 秒后一句
+            # 「好的」把洗衣机启动起来。
+
+    # ② 同句去重（拦）：这一句刚被接管过，说明别的音箱也听到了。
     #    动作不再执行、也不补句，但**这一台照样要停嘴**——
     #    这会儿小爱正念着「没有这个设备」，不压住它，两台就一起念。
-    #    注意要挡在「处理 pending」之前：否则第二台会把第一台刚问出去的
-    #    「确定要启动洗衣机吗」当成「说了别的」作废，用户答「好的」就没人接了。
-    key = _norm_query(query)
-    if key and key in recent and now - recent[key] <= DEDUPE_WINDOW:
+    #    注意要挡在「处理 pending」之后：第二台说的同句不能当成一次确认。
+    if key in recent and now - recent[key] <= DEDUPE_WINDOW:
+        # 刚刚是我们在这台音箱上说话（「好的，开了」），别被回声掐掉
+        if speaker and speaker == info.get("say_speaker") \
+                and now < float(info.get("say_until") or 0):
+            return
         await _hush_and_say(hass, speaker, None, "")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "device": dev, "reason": "duplicate",
             "speaker": speaker, "hushed": bool(speaker)})
         _LOGGER.debug("同句已由别的音箱接管，这台只停嘴：%s / %s", query, device_name or "?")
         return
-
-    # ① 上一条是「要不要启动 X」，这句可能是答复
-    pend = info.get("pending")
-    if pend:
-        if query in CONFIRM_WORDS and time.time() - pend["ts"] <= CONFIRM_TTL:
-            info["pending"] = None
-            await _run_confirmed(hass, opts, pend)
-            return
-        # 说了别的 → 作废，继续走正常流程
-        info["pending"] = None
 
     candidates = opts.get(CONF_ENTITIES) or []
     if not candidates:
@@ -304,9 +336,10 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
             # 有几个一样像（比如「打开洗衣机」，家里两台都叫洗衣机）：
             # 不猜，反问一句。这句话同样算「已被接管」，另一台音箱只停嘴，
             # 否则两台会同时问「是哪个洗衣机」。
+            info["pending"] = None      # 换话题了，之前那条待确认作废
             _remember(info, key, now)
             names = [name for _, name in rivals[:3]]
-            await _hush_and_say(hass, speaker, notify, _ask_text(names))
+            await _hush_and_say(hass, speaker, notify, _ask_text(names), info)
             hass.bus.async_fire("echorosetta_skipped", {
                 "query": query, "device": dev, "reason": "ambiguous",
                 "options": names, "speaker": speaker})
@@ -320,6 +353,16 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "no_verb"})
         return
+
+    # 同一台设备、同一个动作再说一遍 = 同意执行。
+    # 用户听到「要启动吗」之后多半会换个说法重复（「打开富士洗衣机」→
+    # 「打开复式洗衣机」），按原话比会漏，按设备+动作比才稳。
+    if pend and pend.get("entity_id") == entity_id and verb == pend.get("verb"):
+        info["pending"] = None
+        await _run_confirmed(hass, opts, pend, info)
+        return
+    # 认出了别的指令 → 之前那条待确认作废，别让 60 秒后一句「好的」误触发
+    info["pending"] = None
 
     # 米家设备不动：小爱自己会执行，再动就是重复执行
     if entity_id in (opts.get(CONF_MI_ENTITIES) or []):
@@ -346,16 +389,22 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
     if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
-        info["pending"] = {"entity_id": entity_id, "ts": time.time(),
-                           "speaker": speaker, "notify": notify}
         name = control.display_name(hass, entity_id)
-        await _hush_and_say(hass, speaker, notify, "确定要启动%s吗，回一句好的" % name)
+        info["pending"] = {"entity_id": entity_id, "ts": time.time(),
+                           "speaker": speaker, "notify": notify,
+                           "key": key, "verb": verb, "query": query, "name": name}
+        # 不能说「回一句好的」：小爱的对话记录只收**有意图**的话，纯「好的」
+        # 多半根本不记（翻遍记录没一句「好的」），支持连续对话的音箱上它还会
+        # 顺着上一句接着答「先去米家绑定设备吧」。让用户再说一遍原话 —— 这句
+        # 一定进记录，也一定能被认出来；不支持连续对话的音箱本来也得再喊一声。
+        await _hush_and_say(hass, speaker, notify,
+                            "确定要启动%s吗？要启动，就再说一遍刚才那句" % name, info)
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "need_confirm"})
         return
 
     await _hush_and_say(hass, speaker, notify,
-                        control.confirm_text(domain, verb, value, state))
+                        control.confirm_text(domain, verb, value, state), info)
 
     attrs = state.attributes
     before = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
@@ -423,11 +472,15 @@ def _ask_text(names):
     return ""
 
 
-async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str) -> None:
+async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
+                        info: dict | None = None) -> None:
     """打断音箱正在说的话，再补一句。失败不影响主流程。
 
     speaker / notify 由 _pick_entity 按「哪台音箱听到的」选出来，
     可能为空（多台但名字对不上）——那时就只执行、不吭声。
+
+    说话这段时间记在 info 里：小米云常把同一句记两条，第二条会在我们开口后
+    一两秒才到，不挡住它，那声「只停嘴」就会把我们刚说的一半掐掉。
     """
     if speaker and not str(speaker).startswith("notify."):
         try:
@@ -441,6 +494,9 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str) -> None
         try:
             await hass.services.async_call(
                 "notify", "send_message", {"entity_id": notify, "message": text}, blocking=True)
+            if info is not None:
+                info["say_speaker"] = speaker
+                info["say_until"] = time.time() + min(6.0, 0.4 + 0.22 * len(text))
         except Exception as exc:
             _LOGGER.debug("补句失败: %s", exc)
 
@@ -466,13 +522,14 @@ def _sibling_power(hass, entity_id, candidates):
     return None
 
 
-async def _run_confirmed(hass: HomeAssistant, opts: dict, pend: dict) -> None:
+async def _run_confirmed(hass: HomeAssistant, opts: dict, pend: dict,
+                         info: dict | None = None) -> None:
     """确认后真正执行：先开同设备电源（如果有），再按启停。
 
     打断/补句沿用「当初问这句的那台音箱」，别因为 60 秒内换了房间就改到别处说。
     """
     entity_id = pend["entity_id"]
-    await _hush_and_say(hass, pend.get("speaker"), pend.get("notify"), "好的，开始")
+    await _hush_and_say(hass, pend.get("speaker"), pend.get("notify"), "好的，开始", info)
     pwr = _sibling_power(hass, entity_id, opts.get(CONF_ENTITIES) or [])
     try:
         if pwr:
