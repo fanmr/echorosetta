@@ -465,6 +465,58 @@ def match_entity(hass, text, candidates, aliases=None):
     return match_entity_ex(hass, text, candidates, aliases)[0]
 
 
+# ---------------- 反问答「要 A，还是 B」 ----------------
+#
+# 实测（12-06）：问「要复式滚筒洗衣机，还是洗干一体机」，用户答「洗干」。
+# 答复只有两个字、没有动作词，也不是完整设备名 —— 拿去整表匹配既认不出，
+# 还会因为「没有动作」被丢掉。这里只在那两三个候选里选，门槛可以放低：
+# 用户刚被点名回答，说「速干」也应当认成「洗干一体机」（ASR 把洗听成速）。
+
+CHOICE_MIN = 0.7      # 答复的分数低于这个就不认，再问一遍
+CHOICE_MARGIN = 0.12  # 认的那个必须比第二名高出这么多，否则算没听清
+
+_CHOICE_ORDINALS = (
+    (0, ("第一个", "第1个", "第一", "1号", "一号", "前者",
+         "前一个", "前面那个", "前面的", "前边那个", "前头那个")),
+    (1, ("第二个", "第2个", "第二", "2号", "二号", "后者",
+         "后一个", "后面那个", "后面的", "后边那个", "后头那个")),
+    (2, ("第三个", "第3个", "第三", "3号", "三号")),
+)
+
+
+def match_choice(hass, text, options, aliases=None):
+    """在「要 A，还是 B？」的答复里挑出用户选的那一个。
+
+    options 是 `[(entity_id, 念给用户听的名字)]`，顺序就是问话的顺序。
+    返回挑中的 entity_id；两边都沾、或哪个都不像 → None，由调用方再问一遍。
+    """
+    q = _flat(text)
+    core = _core(text)
+    if not q or not options:
+        return None
+    for idx, words in _CHOICE_ORDINALS:      # 「第一个」「后者」这类回答最省事
+        if idx < len(options) and any(w in q for w in words):
+            return options[idx][0]
+
+    rows = []
+    for eid, label in options:
+        names = [v for v, _soft in _looks(hass, eid, aliases)]
+        if label:
+            names.append(_flat(label))
+        score = max((_name_score(q, core, v) for v in names), default=0.0)
+        if score == 0 and len(core) >= 2:
+            # 两字简称放宽一档：「速干」对「洗干一体机」，同序只中一个「干」
+            r = max((_similar(core, v) for v in names), default=0.0)
+            score = round(0.5 + 0.5 * r, 3) if r >= 0.4 else 0.0
+        rows.append((score, eid))
+    rows.sort(key=lambda r: (-r[0], len(r[1])))
+    if rows[0][0] < CHOICE_MIN:
+        return None
+    if len(rows) > 1 and rows[0][0] - rows[1][0] < CHOICE_MARGIN:
+        return None
+    return rows[0][1]
+
+
 # ---------------- 音箱名字 ----------------
 #
 # 采集器报的是米家设备名（「北卧音箱」），HA 里是 media_player 的实体名 +

@@ -23,6 +23,11 @@ CONFIRM_WORDS = ("好的", "好", "好呀", "好吧", "确定", "确认", "是�
                  "可以", "行", "嗯", "启动", "开始", "开吧", "执行", "确定启动")
 CONFIRM_TTL = 60      # 秒：这么久还没答，就当没这回事
 
+# 反问「要 A，还是 B」也要记住，等用户答一句名字（「洗干」）再执行。
+# 用户不会答「好的」—— 问的是哪一台，答的自然就是名字。
+CHOICE_TTL = 60       # 秒
+CHOICE_TRIES = 1      # 没听清时最多再问一遍，问完还不清就不动
+
 # 只喊唤醒词的记录。小爱会为它单独记一条（实测答案是「嗯，你说」「在的」），
 # 它既不是指令，也**不该把刚问出去的「确定要启动 X 吗」作废**——不支持连续
 # 对话的音箱（北卧 L05C，硬件 L05C 回「目前暂不支持该功能」）恰恰要用户再喊
@@ -279,6 +284,51 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     if not key or key in WAKE_WORDS:
         return
 
+    candidates = opts.get(CONF_ENTITIES) or []
+    aliases = opts.get(CONF_ALIASES)
+    if not isinstance(aliases, dict):      # 手改过 entry、或旧配置里不是 dict
+        aliases = {}
+
+    # ⓪' 上一条是「要 A，还是 B」，这句可能是选了其中一个。
+    #     实测（12-06）：问「要复式滚筒洗衣机，还是洗干一体机」，用户答「洗干」，
+    #     我们却拿它当新口令去匹配整张实体表 —— 既没认出是选项，也没认出动作，
+    #     于是静默不动。答复里通常没有动作词（就说两个字），动作沿用原话那句。
+    pick = info.get("pending_choice")
+    if pick:
+        if now - float(pick.get("ts") or 0) > CHOICE_TTL:
+            info["pending_choice"] = None
+            pick = None
+        else:
+            chosen = control.match_choice(
+                hass, query, pick.get("options") or [], aliases)
+            if chosen:
+                if key in recent and now - recent[key] <= DEDUPE_WINDOW:
+                    # 另一台也听到了这句答复：只停嘴，不能执行两遍
+                    info["pending_choice"] = None
+                    await _hush_and_say(hass, speaker, None, "")
+                    return
+                info["pending_choice"] = None
+                info["pending"] = None
+                _remember(info, key, now)
+                domain = chosen.split(".", 1)[0]
+                verb, value = control.extract_verb(query, domain)
+                if not verb:          # 只说了名字 → 动作沿用刚才那句
+                    verb, value = control.extract_verb(pick.get("query") or "", domain)
+                hass.bus.async_fire("echorosetta_skipped", {
+                    "query": query, "entity_id": chosen, "reason": "choice",
+                    "options": [n for _, n in (pick.get("options") or [])],
+                    "speaker": speaker})
+                if not verb:
+                    # 原话也只提了设备（「洗衣机」），没说要干什么
+                    await _hush_and_say(
+                        hass, speaker, notify,
+                        "要%s做什么？" % control.display_name(hass, chosen), info)
+                    return
+                await _act(hass, opts, info, query=pick.get("query") or query,
+                           key=key, entity_id=chosen, verb=verb, value=value,
+                           speaker=speaker, notify=notify, device=dev)
+                return
+
     # ① 上一条是「确定要启动 X 吗」，这句可能是答复。
     #    三种认法，从稳到松：
     #      · 原话重复（同一台音箱）—— 主路径：小爱的对话记录只收有意图的话，
@@ -321,28 +371,45 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         _LOGGER.debug("同句已由别的音箱接管，这台只停嘴：%s / %s", query, device_name or "?")
         return
 
-    candidates = opts.get(CONF_ENTITIES) or []
     if not candidates:
         return
 
     # 先认设备、再解析动作：动作的含义依赖设备域
     # （「暖一点」对灯是色温、对空调是温度；「调到 50」对灯是亮度、对空调是温度）
-    aliases = opts.get(CONF_ALIASES)
-    if not isinstance(aliases, dict):      # 手改过 entry、或旧配置里不是 dict
-        aliases = {}
     entity_id, rivals = control.match_entity_ex(hass, query, candidates, aliases)
     if not entity_id:
         if rivals:
             # 有几个一样像（比如「打开洗衣机」，家里两台都叫洗衣机）：
-            # 不猜，反问一句。这句话同样算「已被接管」，另一台音箱只停嘴，
-            # 否则两台会同时问「是哪个洗衣机」。
+            # 不猜，反问一句，并把这几台记下来等答复。这句话同样算「已被接管」，
+            # 另一台音箱只停嘴，否则两台会同时问「是哪个洗衣机」。
             info["pending"] = None      # 换话题了，之前那条待确认作废
             _remember(info, key, now)
             names = [name for _, name in rivals[:3]]
+            info["pending_choice"] = {
+                "ts": now, "options": list(rivals[:3]), "query": query,
+                "speaker": speaker, "notify": notify, "tries": 0,
+            }
             await _hush_and_say(hass, speaker, notify, _ask_text(names), info)
             hass.bus.async_fire("echorosetta_skipped", {
                 "query": query, "device": dev, "reason": "ambiguous",
                 "options": names, "speaker": speaker})
+            return
+        pick = info.get("pending_choice")
+        if pick:
+            # 刚才问过「要 A，还是 B」，这句两边都不像 → 再问一遍；
+            # 问过一遍还听不清就放手，免得用户被反复追问。
+            names = [n for _, n in (pick.get("options") or [])]
+            tries = int(pick.get("tries") or 0) + 1
+            if tries <= CHOICE_TRIES and names:
+                pick["tries"] = tries
+                info["pending_choice"] = pick
+                await _hush_and_say(hass, speaker, notify,
+                                    "没听清。" + _ask_text(names), info)
+            else:
+                info["pending_choice"] = None
+                await _hush_and_say(hass, speaker, notify, "没听清，这次先不动。", info)
+            hass.bus.async_fire("echorosetta_skipped", {
+                "query": query, "reason": "choice_unclear", "speaker": speaker})
             return
         hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": "no_device"})
         return
@@ -361,15 +428,25 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         info["pending"] = None
         await _run_confirmed(hass, opts, pend, info)
         return
-    # 认出了别的指令 → 之前那条待确认作废，别让 60 秒后一句「好的」误触发
+    # 认出了别的指令 → 之前那条待确认 / 待挑选都作废，
+    # 别让 60 秒后一句「好的」把洗衣机启动起来
     info["pending"] = None
+    info["pending_choice"] = None
 
+    await _act(hass, opts, info, query=query, key=key, entity_id=entity_id,
+               verb=verb, value=value, speaker=speaker, notify=notify, device=dev)
+
+
+async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: str,
+               entity_id: str, verb: str, value, speaker, notify, device=None) -> None:
+    """认准了设备和动作之后：米家就放手、要确认就先问，否则打断 + 补句 + 执行 + 回查。"""
     # 米家设备不动：小爱自己会执行，再动就是重复执行
     if entity_id in (opts.get(CONF_MI_ENTITIES) or []):
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "mi_device"})
         return
 
+    domain = entity_id.split(".", 1)[0]
     state = hass.states.get(entity_id)
     if state is None:
         hass.bus.async_fire("echorosetta_skipped", {
@@ -385,7 +462,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     # 记下「这一句已经被接管」—— 8 秒内再来同句（另一台也听到了）只停嘴。
     # 放在动作之前：两台记录相隔 1~2 秒，先占位才拦得住。
-    _remember(info, key, now)
+    _remember(info, key or _norm_query(query), time.time())
 
     # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
     if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
@@ -422,7 +499,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     hass.bus.async_fire("echorosetta_action", {
         "query": query, "entity_id": entity_id, "service": service,
-        "data": extra, "verb": verb, "device": dev, "speaker": speaker,
+        "data": extra, "verb": verb, "device": device or {}, "speaker": speaker,
     })
 
     delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
@@ -461,14 +538,18 @@ def _remember(info, key, now):
 
 
 def _ask_text(names):
-    """「有几个一样像」时反问的那句话。"""
+    """「有几个一样像」时反问的那句话。
+
+    末尾那句「说名字就行」是给用户指路的：问的是哪一台，答名字最自然；
+    用户以前答「好的」时我们压根听不到（对话记录只收有意图的话）。
+    """
     names = [n for n in names if n]
     if len(names) == 1:
         return "是要%s吗？" % names[0]
     if len(names) == 2:
-        return "要%s，还是%s？" % (names[0], names[1])
+        return "要%s，还是%s？说名字就行。" % (names[0], names[1])
     if names:
-        return "是%s，还是%s？" % ("、".join(names[:-1]), names[-1])
+        return "是%s，还是%s？说名字就行。" % ("、".join(names[:-1]), names[-1])
     return ""
 
 
