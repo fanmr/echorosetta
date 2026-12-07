@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']          # 打 tag 才跑 multiarch：条件里写了 refs/tags/v，不在这儿列就永远触发不了
   pull_request:
   workflow_dispatch:
 
