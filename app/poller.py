@@ -14,6 +14,9 @@ REFRESH = 4 * 3600          # serviceToken 4 小时换一次
 MAX_KNOWN = 5000            # 去重集合上限
 GAP_MIN = 0.15              # 台间最小间隔：再小请求就挤到一起了
 GAP_MAX = 1.0               # 台间最大间隔：别为了一台音箱等太久
+RECENT_KEEP = 12            # 内存里留几条「最近听到」（界面显示 3 条，其余给回执追）
+RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱会重发几天前的老记录
+LOG_KEEP_DAYS = 7           # 日志文件保留几天
 
 
 class Poller:
@@ -44,7 +47,8 @@ class Poller:
             "cycle": 0,
         }
         self._known = set()
-        self._restored = {"days": 0, "today": 0, "last": ""}
+        self._restored = {"days": 0, "today": 0, "recent": 0, "logs": 0, "last": ""}
+        self._restore_logs()
         self._restore_history()
         # 启动时刻：早于这个时间的历史记录只入档、不推送。
         # 全新部署时首轮会拉回十几条历史，若直接推给下游，会把旧口令重放一遍
@@ -56,11 +60,76 @@ class Poller:
         self._push_err_at = 0
 
     # ---------------- 日志 ----------------
+    @staticmethod
+    def _log_dir():
+        d = os.path.join(DATA_DIR, "logs")
+        os.makedirs(d, exist_ok=True)
+        return d
+
     def log(self, msg, level="info"):
         line = {"t": time.strftime("%m-%d %H:%M:%S"), "level": level, "msg": str(msg)}
         with self._lock:
             self.logs.append(line)
-        print("[%s] %s" % (line["t"], msg), flush=True)
+        print("[%s] %s" % (line["t"], line["msg"]), flush=True)
+        self._write_log(line)
+
+    def _write_log(self, line):
+        """日志也落一份盘：重启/升级后，日志页还能看到之前发生过什么。
+
+        只放内存的话，升级一次日志就全清空了 —— 恰恰是最需要回看的时候。
+        按天一个文件（data/logs/app-YYYY-MM-DD.jsonl），保留最近 7 天。
+        写失败只吞掉：日志丢了不该把采集带崩。
+        """
+        try:
+            d = self._log_dir()
+            path = os.path.join(d, "app-%s.jsonl" % time.strftime("%Y-%m-%d"))
+            fresh = not os.path.exists(path)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            if fresh:
+                self._prune_logs(d)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _prune_logs(d):
+        """只留最近 LOG_KEEP_DAYS 天，别让日志把磁盘吃满。"""
+        cutoff = time.strftime("%Y-%m-%d",
+                               time.localtime(time.time() - LOG_KEEP_DAYS * 86400))
+        try:
+            for name in os.listdir(d):
+                if not (name.startswith("app-") and name.endswith(".jsonl")):
+                    continue
+                if name[4:-6] < cutoff:      # app-2026-12-01.jsonl → 日期部分
+                    os.remove(os.path.join(d, name))
+        except OSError:
+            pass
+
+    def _restore_logs(self):
+        """把上次运行的最后几百行读回内存，重启后日志页不是空的。"""
+        try:
+            d = self._log_dir()
+        except OSError:
+            return
+        names = sorted(n for n in os.listdir(d)
+                       if n.startswith("app-") and n.endswith(".jsonl"))
+        rows = []
+        for name in names[-2:]:     # 跨天时前半段在昨天的文件里
+            try:
+                with open(os.path.join(d, name), encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if isinstance(obj, dict) and obj.get("msg") is not None:
+                            rows.append(obj)
+            except OSError:
+                continue
+        with self._lock:
+            for row in rows[-self.logs.maxlen:]:
+                self.logs.append(row)
+        self._restored["logs"] = min(len(rows), self.logs.maxlen)
 
     def tail(self, n=80):
         with self._lock:
@@ -73,11 +142,16 @@ class Poller:
         return d
 
     def _restore_history(self):
-        """重启后把「最后一条」和当日条数回填，顺便重建去重集合。
+        """重启后把「最近听到」、当日条数和去重集合回填。
 
-        这两个值原先只在内存里，容器一重启状态页就全空：
-        最后一条显示「—」、计数从 0 开始，看起来像一条都没采到。
-        这里从最近的 jsonl 回溯，页面一打开就有内容。
+        这些原先只在内存里，容器一重启（升级必重启）状态页就全空：
+        「最近听到」没了、日志没了、最后一条显示「—」，看起来像一条都没采到。
+        记录其实都在 jsonl 里，这里读回来。
+
+        去重集合要从**所有**历史文件重建，不能只读最近两个：
+        音箱偶尔会把几天前的老记录重发一遍（离线后补推），只认最近两天的话，
+        一重启这些老记录就会被当成新记录再入档一次 —— 界面上冒出「前天 18:31」
+        的「最近听到」，档案里也出现重复 rid。
         """
         d = os.path.join(DATA_DIR, "records")
         if not os.path.isdir(d):
@@ -87,31 +161,61 @@ class Poller:
         if not names:
             return
         today = "heard-%s.jsonl" % time.strftime("%Y-%m-%d")
-        last, today_n = None, 0
-        # 只读最近两个文件：去重集合够用，跨天边界也能覆盖到
-        for name in names[-2:]:
-            try:
-                with open(os.path.join(d, name), encoding="utf-8") as f:
-                    for line in f:
-                        try:
-                            obj = json.loads(line)
-                        except Exception:
-                            continue
-                        rid = obj.get("rid")
-                        if rid:
-                            self._known.add(rid)
-                        if name == today:
-                            today_n += 1
-                        last = obj
-            except OSError:
-                continue
+        fresh_after = time.time() - RECENT_FRESH
+        last, today_n, fresh, seen = None, 0, [], set()
+        # 从最新的文件往回读：先凑够「最近几条」，再只为去重集合继续翻旧文件
+        for name in reversed(names):
+            rows = self._read_jsonl(os.path.join(d, name))
+            if name == today:
+                today_n = len(rows)
+            for obj in rows:
+                # 「最后一条」按说话时间挑，不按文件里最后一行的位置：
+                # 音箱补推老记录时会往文件末尾追加一条几天前的，按行尾取就取错人了
+                if last is None or self._epoch(obj) > self._epoch(last):
+                    last = obj
+                rid = obj.get("rid")
+                if rid and len(self._known) < MAX_KNOWN:
+                    self._known.add(rid)
+            for obj in reversed(rows):       # 同一文件里也从新往旧凑
+                if len(fresh) >= RECENT_KEEP:
+                    break
+                rid = obj.get("rid")
+                if (self._epoch(obj) >= fresh_after
+                        and (not rid or rid not in seen)):
+                    seen.add(rid)
+                    fresh.append(obj)
+            if last and len(fresh) >= RECENT_KEEP and len(self._known) >= MAX_KNOWN:
+                break
+        fresh.sort(key=self._epoch)          # 摆回时间顺序，前端倒序显示
+        for obj in fresh:
+            obj["restored"] = True           # 只给前端看：这条是重启前留下的
         if last:
             self.state["last_record"] = last
+        if fresh:
+            self.state["recent"] = fresh
         if today_n:
             self.state["records"] = today_n
         self.state["today"] = today_n
         self._restored = {"days": len(names), "today": today_n,
+                          "recent": len(fresh), "logs": self._restored.get("logs", 0),
                           "last": str((last or {}).get("query") or "")[:40]}
+
+    @staticmethod
+    def _read_jsonl(path):
+        rows = []
+        try:
+            with open(path, encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("query"):
+                        rows.append(obj)
+        except OSError:
+            pass
+        return rows
+
 
     # ---------------- 生命周期 ----------------
     def start(self):
@@ -285,10 +389,11 @@ class Poller:
 
     def _loop(self):
         self.state["running"] = True
-        if self._restored["today"] or self._restored["last"]:
-            self.log("已载入历史：今日 %d 条，最后一条「%s」"
-                     % (self._restored["today"], self._restored["last"] or "(无)"))
         self.log("采集启动")
+        if self._restored["today"] or self._restored["last"]:
+            self.log("已载入历史：今日 %d 条 · 最近 %d 条链路 · 日志 %d 行 · 最后一条「%s」"
+                     % (self._restored["today"], self._restored["recent"],
+                        self._restored["logs"], self._restored["last"] or "(无)"))
         try:
             while not self._stop.is_set():
                 if self._need_login():
@@ -373,7 +478,7 @@ class Poller:
             self.state["last_record"] = item
             recent = self.state["recent"]
             recent.append(item)
-            del recent[:-12]          # 只留最近 12 条，够回执追上就行
+            del recent[:-RECENT_KEEP]  # 只留最近几条，够回执追上就行
             self._write_jsonl(item)
             if self._epoch(item) < cutoff:
                 skipped += 1
@@ -444,7 +549,7 @@ class Poller:
             # state 里只有 devices 是可变列表，拷一份再给接口层，
             # 免得采集线程 append 的时候正好在遍历
             s["devices"] = [dict(r) for r in self.state["devices"]]
-            s["recent"] = [dict(r) for r in self.state["recent"][-12:]]
+            s["recent"] = [dict(r) for r in self.state["recent"][-RECENT_KEEP:]]
         s["alive"] = self.alive
         # 已经叫停但线程还没退（可能正卡在 sleep 里）——前端据此把按钮先切过去
         s["stopping"] = self._stop.is_set() and self.alive

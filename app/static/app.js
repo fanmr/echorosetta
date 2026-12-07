@@ -186,10 +186,12 @@ function drawOne(box, rec) {
   const tr = rec.trace;
   if (!tr) {
     // 回执没到 / 没配：只画到第二步，别硬编一段假的
+    // 重启前留下来的记录（采集器从 jsonl 回填的）如果没有回执，就别再提示去配地址了
     wrap.appendChild(flowStep({
       kind: 'skip', mark: 'skip', label: '执行结果',
-      body: '还没有收到回传',
-      note: '回执由 HA 集成发回；一直空着就在集成设置里填「采集器地址」',
+      body: rec.restored ? '这条是重启前留下的，没有回执' : '还没有收到回传',
+      note: rec.restored ? '回执只留最近几十条，升级时更早的就过期了'
+        : '回执由 HA 集成发回；一直空着就在集成设置里填「采集器地址」',
     }));
     return;
   }
