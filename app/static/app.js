@@ -170,7 +170,10 @@ function whenText(t) {
   const diff = (Date.now() - d.getTime()) / 1000;
   if (diff >= 0 && diff < 60) return '刚刚';
   if (diff >= 0 && diff < 3600) return Math.round(diff / 60) + ' 分钟前';
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const today = new Date().toDateString() === d.toDateString();
+  // 跨天的记录只写「17:57」会让人以为是今天的，带上日期
+  return today ? hm : ((d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm);
 }
 
 /* ---------- 登录 ---------- */
