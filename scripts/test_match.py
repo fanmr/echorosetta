@@ -57,6 +57,9 @@ mod("homeassistant.components.webhook",
 helpers = mod("homeassistant.helpers")
 mod("homeassistant.helpers.config_validation", string=str)
 mod("homeassistant.helpers.network", get_url=lambda *a, **k: "http://ha.local")
+# 回执用 aiohttp 往采集器 POST；测试里传 tr=None 不会真发，但 import 得过得去
+mod("aiohttp", ClientTimeout=lambda *a, **k: None)
+mod("homeassistant.helpers.aiohttp_client", async_get_clientsession=lambda hass: None)
 
 
 class _Cfg:
@@ -617,6 +620,57 @@ if mi:
           entry.options)
 else:
     print("  - 桩里没有米家设备，跳过 mi_pick 落库用例")
+
+print("\n== 执行回执：把整条链路记下来 ==")
+
+
+async def run_trace(query, device, entry_data=None, delay=0):
+    """跑一句，并带上回执对象 —— 界面上那条时间线就是它渲染出来的。"""
+    h = Hass(states, ents, areas, devs)
+    h.bus = Bus()
+    h.services = Services()
+    h.async_create_task = lambda coro: asyncio.ensure_future(coro)
+    data = {"entities": CANDIDATES, "speakers": [SPK], "verify_delay": delay,
+            "confirm_entities": [], "enabled": True}
+    data.update(entry_data or {})
+    entry = Entry2(data)
+    payload = {"query": query, "device": {"name": device}, "rid": "t-1"}
+    tr = init._new_trace(payload, None, entry)
+    await init._handle(h, entry, payload, tr)
+    if delay:
+        # 回查里补「没响应」那句要等 0.2 秒，留够时间让它跑完
+        await asyncio.sleep(delay + 0.4)
+    return h, tr
+
+
+h, tr = asyncio.run(run_trace("打开北卧空调", "客厅音箱"))
+hush = tr.get("hush") or {}
+act = tr.get("action") or {}
+check("回执：记下了打断并补话", hush.get("ok") is True and bool(hush.get("text")), tr)
+check("回执：记下了动的是哪台", "空调" in (act.get("name") or ""), tr)
+check("回执：服务跟真的下发一致", act.get("service") == "climate.turn_on", tr)
+check("回执：说「打开」不冒充成启动", act.get("verb") == "on", tr)
+check("回执：标成「已执行」", tr.get("kind") == "done", tr)
+
+# 认不出设备：不该留个空白让人猜，要写清原因
+h, tr = asyncio.run(run_trace("随便聊聊天气", "客厅音箱"))
+check("回执：认不出设备时写清原因", tr.get("why") == "no_device", tr)
+check("回执：没接管时不留动作", not tr.get("action"), tr)
+
+# 米家设备交给小爱自己：这条最容易被误认成「没回传」
+h, tr = asyncio.run(run_trace("打开空调", "客厅音箱", {"mi_entities": [AC]}))
+check("回执：米家设备标成交给小爱", tr.get("why") == "mi_device", tr)
+
+# 二次确认：问了但还没动，回执要能说清「在等你答复」
+h, tr = asyncio.run(run_trace("启动洗干", "客厅音箱", {"confirm_entities": [WASH_DRY]}))
+check("回执：待确认时标成 confirm", tr.get("kind") == "confirm", tr)
+check("回执：问的那句带动作词", "确定要启动" in (tr.get("hush") or {}).get("text", ""), tr)
+check("回执：待确认时没有动作", not tr.get("action"), tr)
+
+# 回查：桩不模拟状态变化，所以结果应当是「没响应」—— 正是要显示给用户的那种
+h, tr = asyncio.run(run_trace("打开北卧空调", "客厅音箱", delay=0.01))
+check("回执：回查结果也回填了", isinstance(tr.get("verify"), dict), tr)
+check("回执：状态没变判成没响应", (tr.get("verify") or {}).get("ok") is False, tr)
 
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:

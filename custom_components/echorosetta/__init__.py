@@ -1,21 +1,25 @@
 """EchoRosetta：接收对话文本，按界面配置决定是否接管非米家设备。"""
 
 import asyncio
+import ipaddress
 import logging
 import re
 import time
 
 import voluptuous as vol
+import aiohttp
 
 from homeassistant.components import webhook
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from . import control
 from .const import (
     CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
-    CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN, entity_list,
+    CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
+    entity_list,
 )
 
 # 二次确认：这些词算「同意执行」（比对前先去标点、空白和尾部语气词）
@@ -38,6 +42,12 @@ CHOICE_TRIES = 1      # 没听清时最多再问一遍，问完还不清就不�
 # 对话的音箱（北卧 L05C，硬件 L05C 回「目前暂不支持该功能」）恰恰要用户再喊
 # 一次唤醒词才能接话，以前这一条一到就把 pending 清了。
 WAKE_WORDS = ("小爱", "小爱同学", "小爱小爱", "小爱音箱", "小爱同学小爱同学")
+
+# 执行回执：把「有没有压嘴、动了哪台、成没成」告诉采集器，界面才能画出整条链路。
+# 采集器是自己找上门的（它 POST webhook 给 HA），所以来源 IP 就是它；端口猜不中
+# 就在设置里手填。猜的两个端口是项目文档里的标准值：宿主机映射的 19991、容器直连的 8080。
+TRACE_PORTS = (19991, 8080)
+TRACE_TIMEOUT = 2.0
 DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
 RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
 
@@ -177,7 +187,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             payload = await request.json()
         except Exception:
             payload = {}
-        hass.async_create_task(_handle(hass, entry, payload or {}))
+        payload = payload if isinstance(payload, dict) else {}
+        hass.async_create_task(
+            _run_with_trace(hass, entry, payload, _new_trace(payload, request, entry)))
 
     try:
         webhook.async_register(hass, DOMAIN, "EchoRosetta", webhook_id, _on_webhook,
@@ -216,11 +228,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> None:
+async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
+                  tr: dict | None = None) -> None:
     opts = {**entry.data, **entry.options}
     query = (payload.get("query") or "").strip()
     if not query:
         return
+    if tr is not None:
+        tr["query"] = query
 
     # 多音箱：采集器会带上 device（哪台听到的），用来选对打断/补句的那台
     dev = payload.get("device") if isinstance(payload.get("device"), dict) else {}
@@ -232,9 +247,12 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
     })
 
     if not opts.get(CONF_ENABLED, True):
+        if tr is not None:
+            tr["why"] = "disabled"
         return
 
     info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+    info["_tr"] = tr        # _act / _execute 直接往里填，省得一路传参数
 
     # 同一台音箱的 rid 才算重复：不同房间各自听到的是两条独立的事件
     rid = (payload.get("rid") or "").strip()
@@ -263,6 +281,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
 
     seen = info.get("seen_rids") or {}
     if seen_key and seen_key in seen and now - seen[seen_key] <= RID_TTL:
+        _why(info, "duplicate_rid")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "reason": "duplicate_rid"})
         return
@@ -370,6 +389,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
                 and now < float(info.get("say_until") or 0):
             return
         await _hush_and_say(hass, speaker, None, "")
+        _why(info, "duplicate")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "device": dev, "reason": "duplicate",
             "speaker": speaker, "hushed": bool(speaker)})
@@ -377,6 +397,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         return
 
     if not candidates:
+        _why(info, "no_entities")
         return
 
     # 先认设备、再解析动作：动作的含义依赖设备域
@@ -395,6 +416,7 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
                 "speaker": speaker, "notify": notify, "tries": 0,
             }
             await _hush_and_say(hass, speaker, notify, _ask_text(names), info)
+            _why(info, "ambiguous")
             hass.bus.async_fire("echorosetta_skipped", {
                 "query": query, "device": dev, "reason": "ambiguous",
                 "options": names, "speaker": speaker})
@@ -413,15 +435,18 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
             else:
                 info["pending_choice"] = None
                 await _hush_and_say(hass, speaker, notify, "没听清，这次先不动。", info)
+            _why(info, "choice_unclear")
             hass.bus.async_fire("echorosetta_skipped", {
                 "query": query, "reason": "choice_unclear", "speaker": speaker})
             return
+        _why(info, "no_device")
         hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": "no_device"})
         return
 
     domain = entity_id.split(".", 1)[0]
     verb, value = control.extract_verb(query, domain)
     if not verb:
+        _why(info, "no_verb")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "no_verb"})
         return
@@ -451,6 +476,7 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
     """认准了设备和动作之后：米家就放手、要确认就先问，否则打断 + 补句 + 执行 + 回查。"""
     # 米家设备不动：小爱自己会执行，再动就是重复执行
     if entity_id in (opts.get(CONF_MI_ENTITIES) or []):
+        _why(info, "mi_device")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "mi_device"})
         return
@@ -491,6 +517,9 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
         # 顺着上一句接着答「先去米家绑定设备吧」。让用户再说一遍原话 —— 这句
         # 一定进记录，也一定能被认出来；不支持连续对话的音箱本来也得再喊一声。
         await _hush_and_say(hass, speaker, notify, control.ask_text(verb, name), info)
+        tr = info.get("_tr")
+        if tr is not None:
+            tr["kind"] = "confirm"
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "need_confirm"})
         return
@@ -510,15 +539,18 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     打开就只打开，关闭就只关闭；顺带也支持了确认清单里的 light / climate 等域。
     """
     domain = entity_id.split(".", 1)[0]
+    tr = info.get("_tr") if isinstance(info, dict) else None
     if state is None:
         state = hass.states.get(entity_id)
     if state is None:
+        _why(info, "entity_missing")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "entity_missing"})
         return
     if planned is None:
         planned = control.plan(domain, verb, value, state)
     if not planned:
+        _why(info, "unsupported")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "unsupported"})
         return
@@ -551,11 +583,23 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
             svc_domain, svc_name, {"entity_id": entity_id, **extra}, blocking=True)
     except Exception as exc:
         _LOGGER.error("调用 %s 失败: %s", service, exc)
+        if tr is not None:
+            tr["kind"] = "done"
+            tr["error"] = str(exc)[:200]
+            tr["action"] = {"ok": False, "entity_id": entity_id, "name": name,
+                            "service": service, "verb": verb}
         hass.bus.async_fire("echorosetta_action", {
             "query": query, "entity_id": entity_id, "service": service, "error": str(exc)})
         # 失败也得吭声，不然用户以为动了
         await _hush_and_say(hass, speaker, notify, "%s没响应" % name, info)
         return
+
+    if tr is not None:
+        tr["kind"] = "done"
+        tr["action"] = {"ok": True, "entity_id": entity_id, "name": name,
+                        "service": service, "verb": verb,
+                        "value": value if isinstance(value, (int, float)) else None,
+                        "power": pwr}
 
     hass.bus.async_fire("echorosetta_action", {
         "query": query, "entity_id": entity_id, "service": service,
@@ -566,11 +610,12 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
     if delay > 0:
         hass.async_create_task(
-            _verify(hass, entity_id, service, before, delay, speaker, notify))
+            _verify(hass, entity_id, service, before, delay, speaker, notify, tr=tr))
+    # 没开回查：这条链路就到「已下发」为止，由 _run_with_trace 的 finally 发出去
 
 
 async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, delay: float,
-                  speaker=None, notify=None) -> None:
+                  speaker=None, notify=None, tr: dict | None = None) -> None:
     """执行后回查：状态或关键属性没变就发事件，并在那台音箱上说一句没响应。"""
     await asyncio.sleep(delay)
     state = hass.states.get(entity_id)
@@ -580,6 +625,9 @@ async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, del
     after = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
              attrs.get("percentage"))
     ok = after != before
+    # 结论先记下（后面补话要等 0.2 秒，回执不该跟着拖）
+    if tr is not None:
+        tr["verify"] = {"ok": ok}
     hass.bus.async_fire("echorosetta_verified", {
         "entity_id": entity_id, "service": service, "ok": ok,
         "before": list(before), "after": list(after),
@@ -589,6 +637,113 @@ async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, del
                         entity_id, service, delay)
         await _hush_and_say(hass, speaker, notify,
                             "%s没响应" % control.display_name(hass, entity_id), None)
+
+    # 回查结果到了再回传一次：采集器按 rid 覆盖，界面上「结果」那步就从
+    # 「已下发」变成「有反应 / 没响应」。
+    if tr is not None:
+        entry = tr.get("_entry")
+        if entry is not None:
+            await _trace_post(hass, entry, tr)
+
+
+def _new_trace(payload, request=None, entry=None):
+    """一条口令的执行链路。边执行边往里填，最后整个 POST 回采集器。"""
+    dev = payload.get("device") if isinstance(payload.get("device"), dict) else {}
+    return {
+        "rid": str(payload.get("rid") or ""),
+        "query": str(payload.get("query") or ""),
+        "device": str(dev.get("name") or ""),
+        "at": int(time.time()),
+        "hush": None,      # 有没有打断小爱、补了什么话
+        "action": None,    # 动了哪个实体、什么动作
+        "verify": None,    # 回查结果
+        "why": "",         # 没接管时的原因
+        "kind": "",        # confirm = 问了在等答复，done = 执行了
+        "_urls": _trace_seeds(request),
+        "_entry": entry,
+    }
+
+
+def _trace_seeds(request):
+    """猜采集器在哪：谁把这条推过来，就回哪儿去。
+
+    采集器和 HA 常常同一台机器、同一个 docker，来源 IP 可能是容器地址也可能是
+    网关地址；端口从请求里看不出来，所以两个标准端口都试。跨机部署时前一个
+    通常是通的（宿主机映射），同机同网络时后一个能直连容器。
+    """
+    rem = str(getattr(request, "remote", "") or "")
+    if not rem:
+        return []
+    ip = rem.rsplit(":", 1)[0].strip("[]")
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return []
+    if not (addr.is_private or addr.is_loopback):
+        return []
+    return ["http://%s:%d/api/trace" % (ip, p) for p in TRACE_PORTS]
+
+
+def _why(info, reason):
+    """记下「为什么没接管」，界面上就不用瞎猜。"""
+    tr = info.get("_tr") if isinstance(info, dict) else None
+    if tr is not None:
+        tr["why"] = reason
+
+
+async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
+    """把链路回传给采集器。失败只记 debug —— 回执不是主线，不能影响执行。"""
+    if not tr or not tr.get("rid") or entry is None:
+        return
+    opts = {**entry.data, **entry.options}
+    body = {k: v for k, v in tr.items() if not k.startswith("_")}
+    body["at"] = int(time.time())
+
+    base = str(opts.get(CONF_TRACE) or "").strip()
+    info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
+    if base:
+        if "://" not in base:
+            base = "http://" + base
+        base = base.rstrip("/")
+        urls = [base if base.endswith("/api/trace") else base + "/api/trace"]
+    elif "trace_url" in info:
+        # 试过了：命中的地址或空字符串。空的不再重试，免得每条指令都卡超时
+        urls = [info["trace_url"]] if info["trace_url"] else []
+    else:
+        urls = list(tr.get("_urls") or [])
+
+    session = async_get_clientsession(hass)
+    for url in urls:
+        try:
+            async with session.post(url, json=body,
+                                    timeout=aiohttp.ClientTimeout(total=TRACE_TIMEOUT)) as resp:
+                if resp.status < 400:
+                    if info.get("trace_url") != url:
+                        info["trace_url"] = url
+                        # 和「已就绪」一样用 WARNING：HA 默认只把 warning 以上写进日志，
+                        # INFO 在这里是看不见的，而用户需要知道回执到底通没通
+                        _LOGGER.warning("执行回执已接上采集器：%s", url)
+                    return
+                _LOGGER.debug("回执被拒 %s -> HTTP %s", url, resp.status)
+        except Exception as exc:      # noqa: BLE001 —— 采集器没开/没配置都算正常
+            _LOGGER.debug("回执发送失败 %s: %s", url, exc)
+    if not base and "trace_url" not in info:
+        info["trace_url"] = ""
+        _LOGGER.warning("没找到采集器的回执地址（试过 %s）—— 采集器界面会少显示执行结果，"
+                        "可在集成设置里填「采集器地址」", urls or "无")
+
+
+async def _run_with_trace(hass: HomeAssistant, entry: ConfigEntry, payload: dict, tr: dict) -> None:
+    """跑一条口令，跑完不管怎么结束都把链路回传。
+
+    包在 finally 里是为了覆盖那些「认出来了但不动」的分支（米家设备、没认出
+    设备、问了在等答复……）—— 这些恰恰是用户最想知道原因的，只回执行成功
+    的那几条，界面上就只剩「没有回传」。
+    """
+    try:
+        await _handle(hass, entry, payload, tr)
+    finally:
+        await _trace_post(hass, entry, tr)
 
 
 def _remember(info, key, now):
@@ -645,6 +800,15 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
                 info["say_until"] = time.time() + min(6.0, 0.4 + 0.22 * len(text))
         except Exception as exc:
             _LOGGER.debug("补句失败: %s", exc)
+
+    # 回执里记一笔「我们插过手了」：界面第三步要显示压没压住、说了什么。
+    # 只记第一次 —— 执行路径先说「好的，开了」，后面「只停嘴」不该把它盖掉。
+    if info is not None:
+        tr = info.get("_tr")
+        if tr is not None and not tr.get("hush"):
+            tr["hush"] = {"ok": bool(speaker), "text": text or "",
+                          "quiet": not (speaker and notify and text),
+                          "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
 
 
 def _device_switches(hass, entity_id):

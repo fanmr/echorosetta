@@ -120,60 +120,236 @@ async function refreshStatus() {
   // 设置页里给个真实路径，别让人猜 data/ 在哪
   if (s.data_dir) text('cf-jsonl-path', s.data_dir + '/records/');
 
-  renderLast(p.last_record);
+  renderLast(p.recent);
   syncLoginView(s, p);
 }
 
-// 「刚刚听到」：一句原话 + 小爱的回答，像聊天记录，而不是一坨 JSON
-let lastRid = null;
-function renderLast(rec) {
-  const box = $('st-chat');
-  if (!rec || !rec.query) {
+// 「最近听到」：把每条对话走完的整条线画出来 ——
+//   听到 → 小爱回 → EchoRosetta 有没有插手 → 动了哪台、做什么 → 成没成。
+// 前两步采集器自己知道；后三步来自 HA 集成执行完 POST 回来的回执（/api/trace）。
+// 显示最近几条：回执比记录晚 1~5 秒到，只盯最后一条的话，它可能已经被下一句顶掉了。
+let lastSig = '';
+
+const VERB_CN = { on: '打开', start: '启动', off: '关闭', play: '播放',
+  pause: '暂停', resume: '继续', charge: '回充' };
+
+function renderLast(recs) {
+  const box = $('st-flow');
+  const list = (recs || []).filter((r) => r && r.query);
+  if (!list.length) {
     text('st-when', '');
-    lastRid = null;
+    lastSig = '';
     if (!box.querySelector('.empty')) {
       box.innerHTML = '<p class="empty">还没有听到对话。对着音箱说一句试试。</p>';
     }
     return;
   }
 
-  text('st-when', [whenText(rec.t), (rec.device && rec.device.name) || '']
-    .filter(Boolean).join(' · '));
+  const devName = (list[0].device && list[0].device.name) || '';
+  text('st-when', [whenText(list[0].t), devName].filter(Boolean).join(' · '));
 
-  // 每 2 秒刷一次状态，同一条别反复重建 DOM（会打断选中文字、闪一下）
-  const rid = rec.rid || (rec.t + '|' + rec.query);
-  if (rid === lastRid) return;
-  lastRid = rid;
+  // 每 2 秒刷一次状态：内容没变就别重建 DOM（会打断选中文字、还会闪一下）。
+  // 回执到达会换 at，所以「结果」由「已下发」变成「没响应」时能及时重画。
+  const sig = list.map((r) => (r.rid || r.t) + '|' + (r.trace ? String(r.trace.at) : '-')).join('~');
+  if (sig === lastSig) return;
+  lastSig = sig;
 
   box.innerHTML = '';
-  box.appendChild(bubble('me', '你', rec.query));
-  if (rec.answer) box.appendChild(bubble('ai', '小爱', rec.answer));
+  list.forEach((rec, i) => {
+    if (i) {
+      const sep = document.createElement('div');
+      sep.className = 'flow-sep';
+      box.appendChild(sep);
+    }
+    drawOne(box, rec);
+  });
 }
 
-function bubble(kind, who, words) {
+// 一条对话的五步。包一层是为了让「这条的最后一步」不画往下连的竖线——
+// 不包的话 .step:last-child 只认整个列表的最后一个，前面的链路会拖一根悬空的线。
+function drawOne(box, rec) {
+  const wrap = document.createElement('div');
+  wrap.className = 'flow-one';
+  box.appendChild(wrap);
+
+  const devName = (rec.device && rec.device.name) || '';
+  wrap.appendChild(flowStep({
+    kind: 'me', mark: 'ok', label: '听到', who: devName, when: clockOf(rec.t),
+    body: rec.query,
+  }));
+
+  wrap.appendChild(flowStep({
+    kind: 'mine', mark: rec.answer ? 'ok' : 'skip', label: '小爱回复',
+    body: rec.answer || '没有回复（可能被直接打断了）',
+  }));
+
+  const tr = rec.trace;
+  if (!tr) {
+    // 回执没到 / 没配：只画到第二步，别硬编一段假的
+    wrap.appendChild(flowStep({
+      kind: 'skip', mark: 'skip', label: '执行结果',
+      body: '还没有收到回传',
+      note: '回执由 HA 集成发回；一直空着就在集成设置里填「采集器地址」',
+    }));
+    return;
+  }
+
+  wrap.appendChild(renderTakeover(tr));
+  if (tr.action) {
+    wrap.appendChild(renderAction(tr.action));
+    wrap.appendChild(renderResult(tr));
+  } else if (tr.kind === 'confirm') {
+    wrap.appendChild(flowStep({
+      mark: 'skip', label: '控制设备', body: '等你确认，还没有动',
+    }));
+  }
+  // 没接管也没动作时，结论就在「没有接管」那步，不用硬凑两步出来
+}
+
+// 第三步：有没有压掉小爱、有没有补话
+const WHY = {
+  mi_device: '米家设备，交给小爱自己执行',
+  no_device: '没听出说的是哪台设备',
+  no_verb: '认出了设备，但没听出要做什么',
+  no_entities: '还没配要接管的设备',
+  ambiguous: '有几台一样像，反问了一句',
+  choice_unclear: '反问之后没听清是哪台，这次没动',
+  duplicate: '这句刚被另一台音箱处理过，这台只停嘴',
+  duplicate_rid: '同一条记录重复上报，跳过',
+  disabled: '接管已关闭',
+  unsupported: '这个设备不支持该动作',
+  entity_missing: '这台设备在 HA 里找不到了',
+};
+
+function renderTakeover(tr) {
+  const h = tr.hush || {};
+
+  if (tr.action || tr.kind === 'confirm') {
+    // 真插了手：重点说「压没压住、说了什么」
+    const said = h.text || '打断了小爱，没有补话';
+    return flowStep({
+      mark: 'ok', label: 'EchoRosetta 接手',
+      body: h.ok ? said : '没配到这台音箱，只执行、没吭声',
+      note: h.ok ? '先按停小爱那句，再用这台音箱补一句' : '',
+    });
+  }
+
+  return flowStep({
+    mark: 'skip', label: '没有接管',
+    body: WHY[tr.why] || '这句话没有触发动作',
+  });
+}
+
+// 第四步：动的是哪台、做什么
+function renderAction(a) {
+  const name = a.name || a.entity_id || '未知设备';
+  const verb = VERB_CN[a.verb] || a.verb || '操作';
+  const bits = [];
+  if (a.service) bits.push(a.service);
+  if (a.power) bits.push('同时打开了电源');
+  if (a.value != null && a.value !== '') bits.push('参数 ' + a.value);
+  return flowStep({
+    mark: a.ok === false ? 'bad' : 'ok',
+    label: '控制设备',
+    body: name + ' · ' + verb,
+    note: bits.join(' · '),
+  });
+}
+
+// 第五步：成没成
+function renderResult(tr) {
+  const v = tr.verify;
+  if (tr.error) {
+    return flowStep({ mark: 'bad', label: '结果', body: '执行失败', note: tr.error, noteBad: true });
+  }
+  if (!v) {
+    return flowStep({
+      mark: 'skip', label: '结果', body: '已下发，没有回查',
+      note: '没开「执行后回查」就看不到设备到底动没动',
+    });
+  }
+  if (v.ok) {
+    return flowStep({ mark: 'ok', label: '结果', body: '设备有反应了' });
+  }
+  return flowStep({
+    mark: 'bad', label: '结果', body: '设备没响应',
+    note: '状态在回查时间里没变化，可能离线或卡住了',
+    noteBad: true,
+  });
+}
+
+// 一步：左边圆点 + 竖线，右边标题 / 内容 / 小注
+function flowStep(o) {
   const el = document.createElement('div');
-  el.className = 'bubble ' + kind;
-  const w = document.createElement('span');
-  w.className = 'who';
-  w.textContent = who;
-  const p = document.createElement('p');
-  p.textContent = words;             // 一律 textContent：设备名和原话都可能带奇怪字符
-  el.append(w, p);
+  el.className = 'step ' + [o.kind || '', o.mark || ''].join(' ').trim();
+
+  const dot = document.createElement('span');
+  dot.className = 'step-dot';
+
+  const body = document.createElement('div');
+  body.className = 'step-body';
+
+  const head = document.createElement('div');
+  head.className = 'step-head';
+  const b = document.createElement('b');
+  b.textContent = o.label;
+  head.appendChild(b);
+  if (o.who) head.appendChild(muted(o.who, 'step-who'));
+  if (o.when) head.appendChild(muted(o.when, 'step-when'));
+
+  body.appendChild(head);
+  if (o.body) {
+    const p = document.createElement('p');
+    p.className = 'step-text';
+    p.textContent = o.body;        // 一律 textContent：原话里什么字符都可能有
+    body.appendChild(p);
+  }
+  if (o.note) {
+    const n = document.createElement('p');
+    n.className = 'step-note' + (o.noteBad ? ' bad' : '');
+    n.textContent = o.note;
+    body.appendChild(n);
+  }
+
+  el.append(dot, body);
   return el;
+}
+
+function muted(words, cls) {
+  const s = document.createElement('span');
+  s.className = cls;
+  s.textContent = words;
+  return s;
 }
 
 // t 是采集器写的本地时间（YYYY-MM-DDTHH:MM:SS）
 function whenText(t) {
-  if (!t) return '';
-  const d = new Date(t.replace(' ', 'T'));
-  if (isNaN(d.getTime())) return '';
+  const d = parseT(t);
+  if (!d) return '';
   const diff = (Date.now() - d.getTime()) / 1000;
   if (diff >= 0 && diff < 60) return '刚刚';
   if (diff >= 0 && diff < 3600) return Math.round(diff / 60) + ' 分钟前';
-  const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const hm = hmOf(d);
   const today = new Date().toDateString() === d.toDateString();
   // 跨天的记录只写「17:57」会让人以为是今天的，带上日期
   return today ? hm : ((d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm);
+}
+
+// 步骤里给绝对时刻，:17 这种相对时间放在标题旁边容易看错是哪句
+function clockOf(t) {
+  const d = parseT(t);
+  return d ? hmOf(d) : '';
+}
+
+function parseT(t) {
+  if (!t) return null;
+  const d = new Date(String(t).replace(' ', 'T'));
+  return isNaN(d.getTime()) ? null : d;
+}
+
+function hmOf(d) {
+  const p = (n) => (n < 10 ? '0' + n : '' + n);
+  return p(d.getHours()) + ':' + p(d.getMinutes());
 }
 
 /* ---------- 登录 ---------- */

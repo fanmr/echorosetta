@@ -15,6 +15,7 @@ CONF_NOTIFY = "notify"                 # 0.3.x 遗留（单个播报实体），
 CONF_VERIFY = "verify_delay"
 CONF_ENABLED = "enabled"
 CONF_CONFIRM = "confirm_entities"      # 需要二次确认的实体（如洗衣机启停）
+CONF_TRACE = "trace_url"               # 采集器地址：执行完把「动了谁、成没成」回传过去
 
 # CONF_WEBHOOK_URL 只是设置界面里的只读展示字段，不参与配置；
 # CONF_WEBHOOK_ID 是 HA 生成后存在集成条目里的真 id（用来拼地址）

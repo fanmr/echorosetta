@@ -33,6 +33,9 @@ class Poller:
             "pushed": 0,
             "today": 0,
             "last_record": None,
+            # 最近几条：回执（HA 那个「动了谁、成没成」）要几秒才回来，
+            # 那时 last_record 早换成下一句了。留着这几条，回执到了才挂得上。
+            "recent": [],
             # webhook 推送失败单独记：音箱在正常采集，只是下游没收到
             "last_push_error": "",
             # 每台音箱单独记状态：一台出错不该让整页都显示「错误」
@@ -368,6 +371,9 @@ class Poller:
             if st is not None:
                 st["records"] += 1
             self.state["last_record"] = item
+            recent = self.state["recent"]
+            recent.append(item)
+            del recent[:-12]          # 只留最近 12 条，够回执追上就行
             self._write_jsonl(item)
             if self._epoch(item) < cutoff:
                 skipped += 1
@@ -438,6 +444,7 @@ class Poller:
             # state 里只有 devices 是可变列表，拷一份再给接口层，
             # 免得采集线程 append 的时候正好在遍历
             s["devices"] = [dict(r) for r in self.state["devices"]]
+            s["recent"] = [dict(r) for r in self.state["recent"][-12:]]
         s["alive"] = self.alive
         # 已经叫停但线程还没退（可能正卡在 sleep 里）——前端据此把按钮先切过去
         s["stopping"] = self._stop.is_set() and self.alive

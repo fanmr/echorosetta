@@ -10,9 +10,9 @@ from homeassistant.helpers import selector
 
 from .const import (
     CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
-    CONF_SPEAKER, CONF_SPEAKERS, CONF_VERIFY, CONF_WEBHOOK_ID, CONF_WEBHOOK_URL,
-    DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS, aliases_text,
-    entity_list, parse_aliases,
+    CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE, CONF_VERIFY, CONF_WEBHOOK_ID,
+    CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
+    aliases_text, entity_list, parse_aliases,
 )
 from .control import MI_HARD_PLATFORMS, find_speaker, norm_name, speaker_hit
 
@@ -165,6 +165,8 @@ def _base_schema(hass, cur=None):
                 mode=selector.NumberSelectorMode.BOX)),
         vol.Optional(CONF_CONFIRM, default=confirm):
             _entity_picker(allowed),
+        vol.Optional(CONF_TRACE, default=str(cur.get(CONF_TRACE) or "")):
+            selector.TextSelector(selector.TextSelectorConfig()),
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
             selector.BooleanSelector(),
     })

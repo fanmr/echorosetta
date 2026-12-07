@@ -8,7 +8,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, updater, xiaomi
+from . import __version__, trace, updater, xiaomi
 from .config import Config, DATA_DIR
 from .poller import Poller
 
@@ -127,13 +127,28 @@ def _device_rows():
 
 def api_status():
     devices = _device_rows()
+    snap = poller.snapshot()
+
+    # 最近几条挂上 HA 的回执：界面要画「听到 → 小爱回 → 有没有接管 → 动了谁 →
+    # 成没成」整条线。回执是 HA 主动 POST 回来的，比记录晚 1~5 秒到；那会儿
+    # last_record 可能已经换成下一句了，所以按 rid 挂到「最近几条」上再挑。
+    def _with_trace(rec):
+        if not isinstance(rec, dict):
+            return rec
+        rec = dict(rec)
+        rec["trace"] = trace.get(rec.get("rid"))
+        return rec
+
+    snap["last_record"] = _with_trace(snap.get("last_record"))
+    recent = [_with_trace(r) for r in (snap.get("recent") or [])]
+    snap["recent"] = list(reversed(recent[-3:]))     # 新的在前，界面按时间倒序看
     return {
         "logged_in": bool(cfg.user_id and cfg.pass_token),
         "user_id": cfg.user_id,
         "devices": devices,
         # 0.3.x 的字段，留着不碍事；新前端只读 devices
         "device": devices[0] if devices else {},
-        "poller": poller.snapshot(),
+        "poller": snap,
         "config": cfg.masked(),
         "qr": qr.snapshot(),
         "data_dir": DATA_DIR,
@@ -283,6 +298,14 @@ class Handler(BaseHTTPRequestHandler):
         p = u.path
         body = self._json_body()
         try:
+            if p == "/api/trace":
+                # HA 集成执行完回调过来：不落盘，只留最近几十条给界面画链路。
+                # 只收内网来源，避免页面被暴露到公网后谁都能塞一条假回执。
+                if not self._from_lan():
+                    return self._send(403, {"error": "只接受内网来源"})
+                if not trace.put(body):
+                    return self._send(400, {"error": "缺少 rid"})
+                return self._send(200, {"ok": True})
             if p == "/api/login/qr":
                 return self._send(200, qr.start())
             if p == "/api/logout":
