@@ -8,7 +8,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, trace, updater, xiaomi
+from . import __version__, auth, trace, updater, xiaomi
 from .config import Config, DATA_DIR
 from .poller import Poller
 
@@ -110,6 +110,59 @@ class QRSession:
 
 qr = QRSession()
 
+# 这些路径不需要管理密码：登录本身、HA 回执
+AUTH_OPEN = ("/api/auth/state", "/api/auth/login", "/api/auth/logout", "/api/trace")
+
+
+def auth_login(password, ip):
+    """校验密码 → 发 cookie。返回值直接回给前端。"""
+    wait = auth.wait_left(ip)
+    if wait:
+        return 429, {"error": "输错太多次，%d 秒后再试" % wait, "wait": wait}
+    if not cfg.auth_enabled:
+        return 400, {"error": "还没设置管理密码"}
+    if not auth.verify(password, cfg.auth_hash):
+        left = auth.record_fail(ip)
+        if not left:
+            return 429, {"error": "输错太多次，%d 秒后再试" % auth.FAIL_WAIT,
+                         "wait": auth.FAIL_WAIT}
+        return 401, {"error": "密码不对（还可以试 %d 次）" % left}
+    auth.clear_fail(ip)
+    return 200, {"ok": True, "days": auth.DAYS,
+                 "cookie": auth.issue(cfg.auth_secret(), cfg.auth_hash)}
+
+
+def auth_password(old, new, ip):
+    """设置 / 修改 / 关闭管理密码（new 传空 = 关闭）。"""
+    if cfg.auth_enabled:
+        wait = auth.wait_left(ip)
+        if wait:
+            return 429, {"error": "输错太多次，%d 秒后再试" % wait}
+        if not auth.verify(old, cfg.auth_hash):
+            auth.record_fail(ip)
+            return 401, {"error": "当前密码不对"}
+        auth.clear_fail(ip)
+
+    new = (new or "").strip()
+    if not new:
+        if not cfg.auth_enabled:
+            return 400, {"error": "密码是空的"}
+        cfg.set_auth("", enabled=False)
+        poller.log("管理密码已关闭")
+        return 200, {"ok": True, "enabled": False}
+
+    if len(new) < 4:
+        return 400, {"error": "密码太短，至少 4 位"}
+    if len(new) > 128:
+        return 400, {"error": "密码太长了"}
+
+    was = cfg.auth_enabled
+    cfg.set_auth(auth.hash_password(new), enabled=True)
+    poller.log("管理密码已%s" % ("修改" if was else "设置"))
+    # 改完顺手换一张新 cookie，当前浏览器不用再输一次
+    return 200, {"ok": True, "enabled": True,
+                 "cookie": auth.issue(cfg.auth_secret(), cfg.auth_hash)}
+
 
 def _device_rows():
     """配置里选中的音箱 + 运行状态，给状态页和设备页共用。"""
@@ -195,7 +248,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "EchoRosetta/" + __version__
 
     # ---------- 工具 ----------
-    def _send(self, code, body, ctype="application/json; charset=utf-8"):
+    def _send(self, code, body, ctype="application/json; charset=utf-8",
+              cookie=None, cookie_days=None):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         elif isinstance(body, str):
@@ -204,11 +258,35 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if cookie is not None:
+            # cookie 为空 = 清掉（退出登录）
+            age = int((cookie_days or auth.DAYS) * 86400) if cookie else 0
+            self.send_header("Set-Cookie",
+                             "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax"
+                             % (auth.COOKIE, cookie, age))
         self.end_headers()
         try:
             self.wfile.write(body)
         except Exception:
             pass
+
+    # ---------- 管理密码 ----------
+    def _cookie(self, name):
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k == name:
+                return v
+        return None
+
+    def _authed(self):
+        """没设密码就是全开；设了就看 cookie 对不对（改密码后旧 cookie 自动失效）。"""
+        if not cfg.auth_enabled:
+            return True
+        return auth.check(self._cookie(auth.COOKIE), cfg.auth_secret(), cfg.auth_hash)
+
+    def _deny(self):
+        return self._send(401, {"error": "需要管理密码", "auth": True})
 
     def _json_body(self):
         n = int(self.headers.get("Content-Length") or 0)
@@ -259,6 +337,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(500, {"error": str(exc)})
 
     def _api_get(self, p, q):
+        if p == "/api/auth/state":
+            return self._send(200, {"enabled": cfg.auth_enabled,
+                                    "authed": self._authed(),
+                                    "days": auth.DAYS})
+        if p != "/api/trace" and p not in AUTH_OPEN and not self._authed():
+            return self._deny()
         if p == "/api/status":
             return self._send(200, api_status())
         if p == "/api/version":
@@ -306,6 +390,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not trace.put(body):
                     return self._send(400, {"error": "缺少 rid"})
                 return self._send(200, {"ok": True})
+            if p == "/api/auth/login":
+                code, out = auth_login(body.get("password") or "",
+                                       self.client_address[0])
+                cookie = out.pop("cookie", None) if code == 200 else None
+                return self._send(code, out, cookie=cookie)
+            if p == "/api/auth/logout":
+                return self._send(200, {"ok": True}, cookie="")
+            if p == "/api/auth/password":
+                # 没设过密码时谁都能设第一个；设过之后必须带对旧密码（在 auth_password 里校验）
+                code, out = auth_password(body.get("old") or "", body.get("new") or "",
+                                          self.client_address[0])
+                cookie = out.pop("cookie", None) if code == 200 and out.get("enabled") else None
+                return self._send(code, out, cookie=cookie)
+            if not self._authed():
+                return self._deny()
             if p == "/api/login/qr":
                 return self._send(200, qr.start())
             if p == "/api/logout":

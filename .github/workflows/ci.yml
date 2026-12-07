@@ -35,6 +35,16 @@ jobs:
       - name: 前端语法
         run: node --check app/static/app.js
 
+      - name: 回归测试（采集器）
+        run: |
+          python scripts/test_persist.py
+          python scripts/test_auth.py
+
+      - name: 回归测试（HA 集成，桩掉 homeassistant）
+        run: |
+          python -m pip install --quiet voluptuous
+          python scripts/test_match.py
+
       - name: YAML 校验
         run: |
           python -m pip install --quiet pyyaml

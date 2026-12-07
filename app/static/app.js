@@ -1,11 +1,26 @@
 'use strict';
 
 const $ = (id) => document.getElementById(id);
+
+// 设了管理密码而这张浏览器没登录：接口回 401 + auth:true，这里统一弹密码框，
+// 免得每个调用点都写一遍（后台轮询撞上它也不该让页面报一堆错）
+function showGate(msg) {
+  const g = $('gate');
+  if (!g || !g.hidden) return;      // 已经挡着了：别让 2 秒一次的轮询反复改写提示
+  g.hidden = false;
+  if (msg) text('gate-msg', msg);
+  $('gate-pw').focus();
+}
+
 const api = async (path, opts) => {
   const r = await fetch(path, opts);
   const txt = await r.text();
   let data;
   try { data = txt ? JSON.parse(txt) : {}; } catch (e) { data = { raw: txt }; }
+  if (r.status === 401 && data.auth && path !== '/api/auth/login') {
+    showGate('登录已过期，再输一次密码');
+    throw new Error('需要管理密码');
+  }
   if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
   return data;
 };
@@ -618,10 +633,61 @@ async function loadConfig() {
     $('cf-jsonl').checked = !!c.sinks.jsonl.enabled;
     $('cf-wh').checked = !!c.sinks.webhook.enabled;
     $('cf-wh-url').value = c.sinks.webhook.url || '';
+    syncAuthRow(!!(c.auth && c.auth.has_password));
     cfgSig = cfgSigNow();
     syncSaveBtn();
   } catch (e) { /* ignore */ }
 }
+
+/* ---------- 管理密码（设置页那一项） ---------- */
+let authHas = false;
+
+function syncAuthRow(has) {
+  authHas = !!has;
+  text('cf-auth-val', authHas ? '已设置' : '未设置');
+  $('cf-auth-old-wrap').hidden = !authHas;
+  $('btn-auth-off').hidden = !authHas;
+  text('cf-auth-new-label', authHas ? '新密码' : '设一个密码');
+}
+
+// 密码单独走自己的接口：不跟「保存设置」一起发，改了也不会丢别的设置
+$('btn-auth-save').onclick = async () => {
+  const old = $('cf-auth-old').value;
+  const a = $('cf-auth-new').value;
+  const b = $('cf-auth-new2').value;
+  if (authHas && !old) return text('auth-msg', '先填当前密码');
+  if (!a) return text('auth-msg', '先填一个新密码');
+  if (a.length < 4) return text('auth-msg', '至少 4 位');
+  if (a !== b) return text('auth-msg', '两次输入不一致');
+  text('auth-msg', '正在保存…');
+  try {
+    await post('/api/auth/password', { old, new: a });
+    $('cf-auth-old').value = '';
+    $('cf-auth-new').value = '';
+    $('cf-auth-new2').value = '';
+    syncAuthRow(true);
+    text('auth-msg', '已保存，下次打开就要输它了');
+  } catch (e) {
+    text('auth-msg', e.message);
+  }
+};
+
+$('btn-auth-off').onclick = async () => {
+  const old = $('cf-auth-old').value;
+  if (!old) return text('auth-msg', '先填当前密码');
+  if (!confirm('关掉之后，谁打开这个网页都能看记录、改设置、退出登录，确定？')) return;
+  text('auth-msg', '正在关闭…');
+  try {
+    await post('/api/auth/password', { old, new: '' });
+    $('cf-auth-old').value = '';
+    $('cf-auth-new').value = '';
+    $('cf-auth-new2').value = '';
+    syncAuthRow(false);
+    text('auth-msg', '已关闭');
+  } catch (e) {
+    text('auth-msg', e.message);
+  }
+};
 
 $('btn-save').onclick = async () => {
   const payload = readCfgForm();
@@ -814,8 +880,51 @@ async function loadLogs() {
 }
 $('log-auto').onchange = () => { if ($('log-auto').checked) loadLogs(); };
 
+/* ---------- 管理密码 ---------- */
+// 进门之前什么都不轮询：没密码的实例行为和以前一样，直接 startUI()
+let uiStarted = false;
+function startUI() {
+  if (uiStarted) return;
+  uiStarted = true;
+  showTab((location.hash || '').replace('#', ''), false);
+  refreshStatus();
+  setInterval(refreshStatus, 2000);
+  setInterval(() => { if ($('log-auto').checked) loadLogs(); }, 3000);
+}
+
+$('gate-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const pw = $('gate-pw').value;
+  if (!pw) return;
+  const btn = $('gate-btn');
+  btn.disabled = true;
+  text('gate-msg', '正在验证…');
+  try {
+    await post('/api/auth/login', { password: pw });
+    $('gate').hidden = true;
+    $('gate-pw').value = '';
+    text('gate-msg', '');
+    startUI();
+    refreshStatus();
+    loadConfig();
+  } catch (err) {
+    text('gate-msg', err.message);     // 「密码不对（还可以试 4 次）」来自后端
+    $('gate-pw').select();
+  } finally {
+    btn.disabled = false;
+  }
+};
+
 /* ---------- 启动 ---------- */
-showTab((location.hash || '').replace('#', ''), false);
-refreshStatus();
-setInterval(refreshStatus, 2000);
-setInterval(() => { if ($('log-auto').checked) loadLogs(); }, 3000);
+(async () => {
+  try {
+    const s = await api('/api/auth/state');
+    if (s.enabled && !s.authed) {
+      showGate('');
+      return;                      // 验证通过后由 gate 表单接着 startUI()
+    }
+  } catch (e) {
+    // 接口本身不通时不拦人：页面自己会出现「拿不到」之类的提示，比干等着强
+  }
+  startUI();
+})();

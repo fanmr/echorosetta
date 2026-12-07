@@ -119,6 +119,41 @@ main {
 }
 .page-head p { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
 
+/* ───────── 管理密码：进门那张卡 ───────── */
+/* 盖住整个视口，连顶栏一起挡；接口本身也是 401，不是只靠这一层遮罩 */
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(5, 9, 17, .78);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+}
+.gate[hidden] { display: none; }
+.gate-card {
+  width: min(360px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 28px 24px 22px;
+  text-align: center;
+  background: linear-gradient(180deg, rgba(255, 255, 255, .07), rgba(255, 255, 255, .03));
+  border: 1px solid var(--line);
+  border-radius: 26px;
+  box-shadow: 0 30px 70px -40px #000;
+}
+.gate-logo { align-self: center; }
+.gate-card h1 { margin: 0; font-size: 21px; letter-spacing: -.3px; }
+.gate-hint { margin: 0 0 4px; color: var(--muted); font-size: 13.5px; }
+.gate-card input { text-align: center; letter-spacing: 2px; }
+.gate-card button { width: 100%; }
+.gate-msg { margin: 0; min-height: 18px; font-size: 13px; color: var(--bad); }
+
 /* ───────── 卡片 ───────── */
 .card {
   position: relative;
@@ -505,7 +540,7 @@ input.sw:focus-visible { outline: 2px solid rgba(56, 189, 248, .5); outline-offs
 .field { display: flex; flex-direction: column; gap: 8px; }
 .field > span { color: var(--muted); font-size: 13px; }
 
-input[type="number"], input[type="text"] {
+input[type="number"], input[type="text"], input[type="password"] {
   font: inherit;
   font-size: 15px;
   color: var(--ink);

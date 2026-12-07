@@ -22,6 +22,9 @@ DEFAULTS = {
         "jsonl": {"enabled": True},
         "webhook": {"enabled": False, "url": "", "timeout": 8},
     },
+    # 管理密码：默认关闭。hash 为空表示没设过；secret 用来签登录 cookie，
+    # 只在第一次设置密码时随机生成，别手改（改了所有人都要重新登录）
+    "auth": {"enabled": False, "hash": "", "secret": ""},
 }
 
 
@@ -105,7 +108,40 @@ class Config:
         u["has_token"] = bool(u.get("pass_token"))
         u["pass_token"] = "******" if u.get("pass_token") else ""
         d["user"] = u
+        # 管理密码：只给「设没设」，哈希和签名密钥一律不出门
+        a = d.get("auth") or {}
+        d["auth"] = {"enabled": bool(a.get("enabled") and a.get("hash")),
+                     "has_password": bool(a.get("hash"))}
         return d
+
+    # ---- 管理密码 ----
+    @property
+    def auth_hash(self):
+        return str(self.get("auth", "hash", default="") or "")
+
+    @property
+    def auth_enabled(self):
+        """设了密码且开关打开才算启用。只填了 hash 但关着的，等同没设。"""
+        return bool(self.get("auth", "enabled", default=False)) and bool(self.auth_hash)
+
+    def auth_secret(self):
+        """签名密钥，没有就现生成一个存下（0600 的 config，跟 passToken 同级别）。"""
+        cur = str(self.get("auth", "secret", default="") or "")
+        if cur:
+            return cur
+        secret = __import__("secrets").token_hex(32)
+        self.patch({"auth": {"secret": secret}})
+        return secret
+
+    def set_auth(self, password_hash, enabled=True):
+        """设置/修改/关闭密码。关闭时清掉 hash，secret 留着（下次接着用）。"""
+        if not enabled:
+            self.patch({"auth": {"enabled": False, "hash": ""}})
+            return False
+        if not password_hash:
+            raise ValueError("密码哈希为空")
+        self.patch({"auth": {"enabled": True, "hash": password_hash}})
+        return True
 
     # ---- 便捷 ----
     @property

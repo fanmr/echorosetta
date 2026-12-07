@@ -14,6 +14,19 @@
 <body>
 <div class="ambient" aria-hidden="true"></div>
 
+<!-- 管理密码：设了密码时先挡住整个页面，接口也是 401，别指望从 DOM 里能翻出内容 -->
+<div class="gate" id="gate" hidden>
+  <form class="gate-card" id="gate-form">
+    <img class="gate-logo" src="/static/logo.svg" alt="" width="46" height="46">
+    <h1>EchoRosetta</h1>
+    <p class="gate-hint">这台采集器设了管理密码，先输一下。</p>
+    <input type="password" id="gate-pw" placeholder="管理密码"
+           autocomplete="current-password" required>
+    <button class="primary" id="gate-btn" type="submit">进入</button>
+    <p class="gate-msg" id="gate-msg"></p>
+  </form>
+</div>
+
 <header>
   <a class="brand" href="#status" id="brand">
     <img class="logo" src="/static/logo.svg" alt="" width="34" height="34">
@@ -245,6 +258,41 @@
           <button class="ghost small" id="btn-test">发送测试</button>
           <span class="muted" id="test-msg"></span>
         </div>
+      </div>
+    </div>
+
+    <!-- 管理密码 -->
+    <div class="card set" data-set>
+      <button class="set-head" type="button">
+        <span class="set-ico">
+          <svg viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9" rx="2.4"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
+        </span>
+        <span class="set-text"><b>管理密码</b><small>打开这个网页要先输密码</small></span>
+        <span class="set-val" id="cf-auth-val">—</span>
+        <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+      </button>
+      <div class="set-body">
+        <label class="field" id="cf-auth-old-wrap" hidden>
+          <span>当前密码</span>
+          <input type="password" id="cf-auth-old" autocomplete="current-password">
+        </label>
+        <label class="field">
+          <span id="cf-auth-new-label">设一个密码</span>
+          <input type="password" id="cf-auth-new" placeholder="至少 4 位"
+                 autocomplete="new-password">
+        </label>
+        <label class="field">
+          <span>再输一遍</span>
+          <input type="password" id="cf-auth-new2" autocomplete="new-password">
+        </label>
+        <div class="actions">
+          <button class="ghost small" id="btn-auth-save">保存密码</button>
+          <button class="ghost small" id="btn-auth-off" hidden>关闭密码</button>
+          <span class="muted" id="auth-msg"></span>
+        </div>
+        <p class="note">只存在 <code>data/config.json</code> 里，加盐哈希、不存明文；
+          登录后这台浏览器记 30 天。忘了密码就把 config.json 里的 <code>auth</code>
+          整段删掉再重启。HA 集成回传执行结果走另一个接口，不受影响。</p>
       </div>
     </div>
 
