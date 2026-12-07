@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">  
-  <img alt="version" src="https://img.shields.io/badge/version-0.4.0-blue">  
+  <img alt="version" src="https://img.shields.io/badge/version-0.5.0-blue">  
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">  
   <img alt="python" src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white">  
   <img alt="deps" src="https://img.shields.io/badge/dependencies-0-brightgreen">  
@@ -50,6 +50,17 @@ EchoRosetta 把那些记录拉下来，翻译成 JSONL 或 Webhook，交到你�
 零第三方依赖：整个采集器只用 Python 标准库，镜像基于 `python:3.12-alpine`，  
 构建时不联网装包，arm64（群晖 / 飞牛 / 树莓派）和 x86 都能跑。
 
+## 界面
+
+<p align="center">
+  <img src="docs/images/ui-desktop.webp" width="640" alt="桌面端状态页">
+  <img src="docs/images/ui-mobile.webp" width="196" alt="手机端状态页">
+</p>
+
+状态页只留三件事：今天听到几句、已推送几句、每台多久看一次；下面直接把最后一句对话
+摆出来 —— 你说的那句在右、小爱的回答在左，不再是 JSON。设置页一行一项，点开再改，
+收起时也看得到当前值（1.5 秒 / 已开 / 域名）。手机上是底部胶囊导航，和桌面同一套布局。
+
 ## 快速开始
 
 ```bash
@@ -66,10 +77,10 @@ docker compose up -d --build
 不用 compose 也行：
 
 ```bash
-docker build -t echorosetta:0.4.0 .
+docker build -t echorosetta:0.5.0 .
 docker run -d --name echorosetta -p 19991:8080 \
   -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
-  --restart unless-stopped echorosetta:0.4.0
+  --restart unless-stopped echorosetta:0.5.0
 ```
 
 > 容器内固定监听 8080，宿主机端口随便改（compose 默认映射到 19991）。  

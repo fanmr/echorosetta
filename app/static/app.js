@@ -14,20 +14,30 @@ const post = (path, body) => api(path, {
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body || {}),
 });
+const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
 
-/* ---------- 标签页 ---------- */
+/* ---------- 标签页（地址栏 #设置 也能直接打开） ---------- */
+const TABS = ['status', 'login', 'device', 'config', 'logs', 'about'];
+
+function showTab(name, remember = true) {
+  if (!TABS.includes(name)) name = 'status';
+  document.querySelectorAll('.tab').forEach((x) => {
+    x.classList.toggle('active', x.dataset.tab === name);
+  });
+  document.querySelectorAll('.tab-panel').forEach((x) => {
+    x.classList.toggle('active', x.id === 'tab-' + name);
+  });
+  if (remember && history.replaceState) history.replaceState(null, '', '#' + name);
+  if (name === 'device') loadDevices();
+  if (name === 'logs') loadLogs();
+  if (name === 'config') loadConfig();
+  if (name === 'about') loadAbout();
+}
+
 document.querySelectorAll('.tab').forEach((b) => {
-  b.onclick = () => {
-    document.querySelectorAll('.tab').forEach((x) => x.classList.remove('active'));
-    document.querySelectorAll('.tab-panel').forEach((x) => x.classList.remove('active'));
-    b.classList.add('active');
-    $('tab-' + b.dataset.tab).classList.add('active');
-    if (b.dataset.tab === 'device') loadDevices();
-    if (b.dataset.tab === 'logs') loadLogs();
-    if (b.dataset.tab === 'config') loadConfig();
-    if (b.dataset.tab === 'about') loadAbout();
-  };
+  b.onclick = () => showTab(b.dataset.tab);
 });
+$('brand').onclick = (e) => { e.preventDefault(); showTab('status'); };
 
 /* ---------- 状态 ---------- */
 // 已登录时点过「重新登录」，才让二维码露出来
@@ -40,15 +50,23 @@ let qrTriedAt = 0;
 let lastStatus = { logged_in: false, poller: {}, qr: {} };
 
 // 没在采集时只能点「启动」，在采集时只能点「停止」
-// 样式也跟着走：能按的那个用品牌蓝（primary），另一个退回 ghost 灰，
-// 否则采集中会出现「蓝色的启动按钮是灰的、白色的停止按钮才是能点的」这种反直觉画面
-// stopping 期间两个都禁掉：线程还没退出，此时点「启动」后端不会真的重启（start 见到线程活着就返回）
+// stopping 期间两个都禁掉：线程还没退出，此时点「启动」后端不会真的重启
 function setPollerButtons(running, stopping = false) {
   const start = $('btn-start'), stop = $('btn-stop');
   start.disabled = running || stopping;
   stop.disabled = !running || stopping;
   start.className = (!running && !stopping) ? 'primary' : 'ghost';
   stop.className = (running && !stopping) ? 'primary' : 'ghost';
+}
+
+function text(id, value) {
+  const el = $(id);
+  if (el && el.textContent !== value) el.textContent = value;
+}
+
+// 「今天听到」这类数字：0 也照常显示，别留空
+function num(id, value) {
+  text(id, value == null || value === '' ? '—' : String(value));
 }
 
 async function refreshStatus() {
@@ -59,44 +77,100 @@ async function refreshStatus() {
   const p = s.poller || {};
   // 「在采集」以线程活着且没被叫停为准；点停止后线程可能还在 sleep，不算在采集
   const running = !!p.alive && !p.stopping;
-  $('dot').className = 'dot ' + (s.logged_in ? (running ? 'ok' : 'idle') : 'bad');
-  $('st-state').textContent = !s.logged_in ? '未登录'
-    : (p.stopping ? '停止中…' : (running ? '运行中' : '已停止'));
-  $('st-detail').textContent = p.last_error ? ('错误：' + p.last_error) : (running ? '正常' : '');
-  setPollerButtons(running, !!p.stopping);
-  $('st-user').textContent = s.logged_in ? ('已登录 ' + s.user_id) : '未登录';
-  $('st-token').textContent = p.token_age == null ? '' :
-    ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
   const devs = s.devices || [];
-  if (!devs.length) {
-    $('st-device').textContent = '未选择';
-    $('st-hw').textContent = '';
-  } else if (devs.length === 1) {
-    $('st-device').textContent = devs[0].name || devs[0].miot_did;
-    $('st-hw').textContent = devs[0].hardware
-      ? (devs[0].hardware + (devs[0].mina_id ? '' : '（未解析）')) : '';
-  } else {
-    $('st-device').textContent = devs.length + ' 台';
-    $('st-hw').textContent = devs.map((d) => d.name || d.miot_did).join(' · ');
-  }
-  // 单台出错时把音箱名带上，否则「出错：…」看不出是哪个房间
-  const bad = devs.filter((d) => d.last_error);
-  const err = bad.length ? ((bad[0].name || bad[0].miot_did) + '：' + bad[0].last_error)
-    : (p.last_error || '');
-  $('st-detail').textContent = err ? ('错误：' + err)
-    : (p.last_push_error ? ('推送失败：' + p.last_push_error) : (running ? '正常' : ''));
-  // 轮询节奏：多台时台间间隔自动变小；接口慢或台数多，上轮耗时会超过设定值
+
+  $('dot').className = 'dot ' + (s.logged_in ? (running ? 'ok' : 'idle') : 'bad');
+  text('st-state', !s.logged_in ? '未登录'
+    : (p.stopping ? '停止中' : (running ? '正在采集' : '已停止')));
+  setPollerButtons(running, !!p.stopping);
+
+  // 第一行概览：用一句人话说清现在是什么状态
+  text('st-sub', !s.logged_in ? '还没登录小米账号，先去「登录」扫个码。'
+    : (p.stopping ? '采集线程正在收尾，稍等。'
+      : (running ? '每台音箱按下面的节奏看一眼，新对话会自动收下。'
+        : '采集已暂停，点「启动采集」继续。')));
+
+  // 哪几台在听
+  text('st-device', !devs.length ? '还没选音箱'
+    : (devs.length === 1 ? (devs[0].name || devs[0].miot_did)
+      : devs.length + ' 台 · ' + devs.map((d) => d.name || d.miot_did).join('、')));
+
+  num('st-today', p.records);
+  num('st-pushed', p.pushed);
+  text('st-gap', p.interval || '—');
+
+  // 明细（放在「运行信息」里，不放主视觉）
+  text('st-user', s.logged_in ? ('已登录' + (s.user_id ? ' · ' + s.user_id : '')) : '未登录');
+  text('st-token', p.token_age == null ? '—'
+    : ('约 ' + Math.max(1, Math.round(p.token_age / 60)) + ' 分钟前刷新'));
   const pace = [];
   if (p.interval) pace.push('每台 ' + p.interval + ' 秒');
   if (devs.length > 1 && p.device_gap) pace.push('台间 ' + p.device_gap + ' 秒');
-  if (p.cycle) pace.push('实际周期 ' + p.cycle + ' 秒');
-  $('st-pace').textContent = pace.join(' · ');
-  $('st-count').textContent = (p.records || 0) + ' / ' + (p.pushed || 0);
-  $('st-lastok').textContent = p.last_ok ? ('最后成功 ' + new Date(p.last_ok * 1000).toLocaleTimeString()) : '';
-  $('st-last').textContent = p.last_record ? JSON.stringify(p.last_record, null, 2) : '—';
+  if (p.cycle) pace.push('实际一轮 ' + p.cycle + ' 秒');
+  text('st-pace', pace.join(' · ') || '—');
+  text('st-lastok', p.last_ok ? new Date(p.last_ok * 1000).toLocaleTimeString() : '—');
 
-  // 登录视图（已登录 / 扫码二选一）
+  // 单台出错时把音箱名带上，否则「出错：…」看不出是哪个房间
+  const bad = devs.filter((d) => d.last_error);
+  const err = bad.length ? ((bad[0].name || bad[0].miot_did) + '：' + bad[0].last_error)
+    : (p.last_error || p.last_push_error || '');
+  $('st-err-row').hidden = !err;
+  text('st-err', err);
+
+  // 设置页里给个真实路径，别让人猜 data/ 在哪
+  if (s.data_dir) text('cf-jsonl-path', s.data_dir + '/records/');
+
+  renderLast(p.last_record);
   syncLoginView(s, p);
+}
+
+// 「刚刚听到」：一句原话 + 小爱的回答，像聊天记录，而不是一坨 JSON
+let lastRid = null;
+function renderLast(rec) {
+  const box = $('st-chat');
+  if (!rec || !rec.query) {
+    text('st-when', '');
+    lastRid = null;
+    if (!box.querySelector('.empty')) {
+      box.innerHTML = '<p class="empty">还没有听到对话。对着音箱说一句试试。</p>';
+    }
+    return;
+  }
+
+  text('st-when', [whenText(rec.t), (rec.device && rec.device.name) || '']
+    .filter(Boolean).join(' · '));
+
+  // 每 2 秒刷一次状态，同一条别反复重建 DOM（会打断选中文字、闪一下）
+  const rid = rec.rid || (rec.t + '|' + rec.query);
+  if (rid === lastRid) return;
+  lastRid = rid;
+
+  box.innerHTML = '';
+  box.appendChild(bubble('me', '你', rec.query));
+  if (rec.answer) box.appendChild(bubble('ai', '小爱', rec.answer));
+}
+
+function bubble(kind, who, words) {
+  const el = document.createElement('div');
+  el.className = 'bubble ' + kind;
+  const w = document.createElement('span');
+  w.className = 'who';
+  w.textContent = who;
+  const p = document.createElement('p');
+  p.textContent = words;             // 一律 textContent：设备名和原话都可能带奇怪字符
+  el.append(w, p);
+  return el;
+}
+
+// t 是采集器写的本地时间（YYYY-MM-DDTHH:MM:SS）
+function whenText(t) {
+  if (!t) return '';
+  const d = new Date(t.replace(' ', 'T'));
+  if (isNaN(d.getTime())) return '';
+  const diff = (Date.now() - d.getTime()) / 1000;
+  if (diff >= 0 && diff < 60) return '刚刚';
+  if (diff >= 0 && diff < 3600) return Math.round(diff / 60) + ' 分钟前';
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
 /* ---------- 登录 ---------- */
@@ -118,25 +192,24 @@ function syncLoginView(s, p) {
   if (!panel) $('qr').innerHTML = '';
 
   if (loggedIn) {
-    $('lg-user').textContent = '已登录' + (s.user_id ? ' · ' + s.user_id : '');
-    $('lg-token').textContent = p.token_age == null ? '' :
-      ('令牌 ' + Math.round(p.token_age / 60) + ' 分钟前刷新');
+    text('lg-user', '已登录' + (s.user_id ? ' · ' + s.user_id : ''));
+    text('lg-token', p.token_age == null ? ''
+      : ('令牌约 ' + Math.max(1, Math.round(p.token_age / 60)) + ' 分钟前刷新'));
   }
   if (!panel) return;
 
-  $('qr-state').textContent = QR_TEXT[q.state] || q.state || '—';
+  text('qr-state', QR_TEXT[q.state] || q.state || '—');
   if (q.state === 'waiting') {
-    $('qr-msg').textContent = '剩余 ' + q.expires_in + ' 秒 · 请用米家 App 扫码';
+    text('qr-msg', '剩余 ' + q.expires_in + ' 秒 · 用米家 App 扫一下');
   } else if (q.message) {
-    $('qr-msg').textContent = q.message;
+    text('qr-msg', q.message);
   } else if (q.state === 'done') {
-    $('qr-msg').textContent = '账号 ' + (q.user_id || '');
+    text('qr-msg', '账号 ' + (q.user_id || ''));
   } else if (q.state === 'idle') {
-    $('qr-msg').textContent = '正在申请二维码…';
+    text('qr-msg', '正在申请二维码…');
   }
 
   // 过期自动换一张；没登录但还没有码（首屏、刚退出登录）也自动来一张
-  // 上一轮二维码已过期时不必等冷却，直接换新的
   const need = q.state === 'expired' ||
     (!loggedIn && (q.state === 'idle' || q.state === 'done'));
   if (need && !qrBusy && (q.state === 'expired' || Date.now() - qrTriedAt > 5000)) requestQr();
@@ -145,27 +218,26 @@ function syncLoginView(s, p) {
 async function requestQr() {
   qrBusy = true;
   qrTriedAt = Date.now();
-  $('qr-msg').textContent = '正在申请二维码…';
-  $('qr-state').textContent = QR_TEXT.idle;
+  text('qr-msg', '正在申请二维码…');
+  text('qr-state', QR_TEXT.idle);
   try {
     const r = await post('/api/login/qr');
     const box = $('qr');
     box.innerHTML = '';
     const img = document.createElement('img');
     img.src = '/api/login/qr.png?ts=' + Date.now();
-    img.width = 220; img.height = 220; img.alt = '小米登录二维码';
-    img.onerror = () => { box.innerHTML = '<span class="hint">图片加载失败</span>'; };
+    img.alt = '小米登录二维码';
+    img.onerror = () => { box.innerHTML = '<span class="muted">图片加载失败</span>'; };
     box.appendChild(img);
-    $('qr-state').textContent = QR_TEXT.waiting;
-    $('qr-msg').textContent = '用米家 App 扫码（' + r.expires_in + ' 秒有效）';
+    text('qr-state', QR_TEXT.waiting);
+    text('qr-msg', '二维码 ' + r.expires_in + ' 秒内有效');
   } catch (e) {
-    $('qr-state').textContent = QR_TEXT.error;
-    $('qr-msg').textContent = e.message;
+    text('qr-state', QR_TEXT.error);
+    text('qr-msg', e.message);
   } finally {
     qrBusy = false;
   }
-  // 这里不再调 refreshStatus：界面上该更新的已经更新，
-  // 让 2 秒一次的状态轮询去对齐即可，避免「状态没变 → 又申请一次」的死循环。
+  // 不再主动 refreshStatus：让 2 秒一次的状态轮询去对齐，避免反复申请
 }
 $('btn-qr').onclick = requestQr;
 
@@ -195,7 +267,7 @@ $('btn-logout').onclick = async () => {
   refreshStatus();          // 变成未登录 → 自动重新出码
 };
 
-/* ---------- 设备 ---------- */
+/* ---------- 音箱 ---------- */
 // 列表缓存：勾选时本地先改、再整体提交，不必每点一下就重拉一次小米接口
 let devCache = [];
 
@@ -205,7 +277,7 @@ async function loadDevices() {
   try {
     const r = await api('/api/devices');
     devCache = r.devices || [];
-    if (!devCache.length) { ul.innerHTML = '<li class="empty">没有找到音箱</li>'; return; }
+    if (!devCache.length) { ul.innerHTML = '<li class="empty">这个账号下没有找到音箱</li>'; return; }
     renderDevices();
   } catch (e) {
     ul.innerHTML = '<li class="empty">' + e.message + '</li>';
@@ -215,18 +287,19 @@ async function loadDevices() {
 function renderDevices() {
   const ul = $('dev-list');
   const chosen = devCache.filter((d) => d.selected);
-  $('dev-sum').textContent = chosen.length
+  text('dev-sum', chosen.length
     ? '已选 ' + chosen.length + ' 台'
-    : '还没选，采集不会启动';
+    : '还没选音箱');
+
   ul.innerHTML = '';
   devCache.forEach((d) => {
     const li = document.createElement('li');
     li.className = 'dev' + (d.selected ? ' sel' : '');
 
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.checked = !!d.selected;
-    box.setAttribute('aria-label', d.name || d.miot_did);
+    const ico = document.createElement('span');
+    ico.className = 'dev-ico';
+    ico.innerHTML = '<svg viewBox="0 0 24 24"><rect x="6" y="3" width="12" height="18" rx="3.4"/>'
+      + '<path d="M9.5 8.5h5M9.5 12h5"/><circle cx="12" cy="16.6" r="1.1"/></svg>';
 
     const body = document.createElement('div');
     body.className = 'dev-body';
@@ -235,29 +308,37 @@ function renderDevices() {
     name.textContent = d.name || d.miot_did;      // 用 textContent：设备名可能带特殊字符
     const meta = document.createElement('div');
     meta.className = 'dev-meta';
-    meta.textContent = [d.hardware, d.miot_did, d.online === false ? '离线' : '']
-      .filter(Boolean).join(' · ');
+    meta.textContent = [d.hardware, d.online === false ? '离线' : '']
+      .filter(Boolean).join(' · ') || '状态未知';
     body.append(name, meta);
 
     const side = document.createElement('div');
     side.className = 'dev-side';
-    if (!d.selected) {
-      side.textContent = '未选';
-    } else if (d.last_error) {
+    if (d.last_error) {
       side.textContent = '出错';
       side.title = d.last_error;
       side.classList.add('bad');
-    } else {
-      side.textContent = (d.ok ? '正常' : '等待') + ' · ' + (d.records || 0) + ' 条';
+    } else if (d.selected) {
+      side.textContent = (d.ok ? '正常' : '等待') + ' · ' + (d.records || 0) + ' 句';
     }
 
-    li.append(box, body, side);
+    // 开关：点整行也能切换
+    const sw = document.createElement('label');
+    sw.className = 'switch';
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.className = 'sw';
+    box.checked = !!d.selected;
+    box.setAttribute('aria-label', d.name || d.miot_did);
+    box.onchange = () => toggleDevice(d, box.checked);
+    sw.appendChild(box);
+
+    li.append(ico, body, side, sw);
     li.onclick = (ev) => {
-      if (ev.target === box) return;      // 勾选框自己会触发 change
+      if (sw.contains(ev.target)) return;      // 开关自己会触发 change
       box.checked = !box.checked;
       toggleDevice(d, box.checked);
     };
-    box.onchange = () => toggleDevice(d, box.checked);
     ul.appendChild(li);
   });
 }
@@ -280,6 +361,14 @@ async function toggleDevice(d, on) {
 $('btn-refresh-dev').onclick = loadDevices;
 
 /* ---------- 设置 ---------- */
+// 设置项：点标题展开/收起。开关在标题行里，点它不该连带展开
+document.querySelectorAll('.set-head').forEach((head) => {
+  head.onclick = (ev) => {
+    if (ev.target.closest('.switch')) return;
+    head.parentElement.classList.toggle('open');
+  };
+});
+
 // 上次载入/保存后的表单快照，用来判断有没有改动
 let cfgSig = '';
 
@@ -311,14 +400,29 @@ function cfgFormValid() {
 function syncSaveBtn() {
   const dirty = cfgSig !== '' && cfgSigNow() !== cfgSig;
   $('btn-save').disabled = !dirty || !cfgFormValid();
+  syncCfgView();
+}
+
+// 收起时也要能看出当前值，不用点开
+function syncCfgView() {
+  const iv = $('cf-interval').value.trim();
+  const lm = $('cf-limit').value.trim();
+  text('cf-interval-val', (iv || '—') + ' 秒');
+  text('cf-limit-val', (lm || '—') + ' 条');
+  text('cf-jsonl-val', $('cf-jsonl').checked ? '已开' : '已关');
+  const on = $('cf-wh').checked;
+  const url = $('cf-wh-url').value.trim();
+  let host = '';
+  try { host = url ? new URL(url).host : ''; } catch (e) { host = ''; }
+  text('cf-wh-val', on ? (host || '已开') : '已关');
 }
 
 function listenCfg() {
   ['cf-interval', 'cf-limit', 'cf-wh-url'].forEach((id) => {
-    $(id).addEventListener('input', () => { $('save-msg').textContent = ''; syncSaveBtn(); });
+    $(id).addEventListener('input', () => { text('save-msg', ''); syncSaveBtn(); });
   });
   ['cf-jsonl', 'cf-wh'].forEach((id) => {
-    $(id).addEventListener('change', () => { $('save-msg').textContent = ''; syncSaveBtn(); });
+    $(id).addEventListener('change', () => { text('save-msg', ''); syncSaveBtn(); });
   });
 }
 listenCfg();
@@ -348,21 +452,21 @@ $('btn-save').onclick = async () => {
     $('cf-wh-url').value = payload.sinks.webhook.url;
     cfgSig = cfgSigNow();
     syncSaveBtn();
-    $('save-msg').textContent = '已保存 ' + new Date().toLocaleTimeString();
+    text('save-msg', '已保存 ' + new Date().toLocaleTimeString());
   } catch (e) {
-    $('save-msg').textContent = e.message;
+    text('save-msg', e.message);
   }
 };
 
 $('btn-test').onclick = async () => {
-  $('test-msg').textContent = '发送中…';
+  text('test-msg', '发送中…');
   try {
     await post('/api/test-push', {
       webhook: { enabled: true, url: $('cf-wh-url').value.trim() },
     });
-    $('test-msg').textContent = '推送成功';
+    text('test-msg', '推送成功');
   } catch (e) {
-    $('test-msg').textContent = '失败：' + e.message;
+    text('test-msg', '失败：' + e.message);
   }
 };
 
@@ -379,51 +483,89 @@ $('btn-stop').onclick = async () => {
 
 /* ---------- 关于 / 升级 ---------- */
 let upManifest = null;      // 检查到的新版本清单，升级时原样回传
+let upStop = false;         // 停止进度轮询（装完了 / 失败了）
 
 async function loadAbout() {
   try {
     const v = await api('/api/version');
-    $('ab-ver').textContent = 'EchoRosetta v' + v.version;
-    $('ab-meta').textContent = (v.docker ? '运行在容器内' : '本机直接运行')
-      + ' · 代码目录 ' + v.app_root;
-    $('ab-repo').textContent = 'github.com/' + (v.update_repo || '');
+    text('ab-ver', 'EchoRosetta v' + v.version);
+    text('ab-meta', v.docker ? 'Docker 容器' : '本机运行');
+    text('ab-run', v.docker ? 'Docker 容器' : '本机直接运行');
+    text('ab-dir', v.app_root || '—');
+    text('ab-repo', 'github.com/' + (v.update_repo || ''));
     const l = v.last || {};
     if (l.to) {
       $('ab-last-card').hidden = false;
-      $('ab-last').textContent = 'v' + l.from + ' → v' + l.to + ' · ' +
-        new Date(l.at * 1000).toLocaleString();
+      text('ab-last', 'v' + l.from + ' → v' + l.to + ' · ' +
+        new Date(l.at * 1000).toLocaleDateString());
       $('btn-rollback').hidden = !l.backup;     // 回滚过一次就没备份了
     } else {
       $('ab-last-card').hidden = true;
     }
   } catch (e) {
-    $('ab-ver').textContent = '拿不到版本信息：' + e.message;
+    text('ab-ver', '拿不到版本信息');
+    text('ab-meta', e.message);
   }
 }
 
 $('btn-check').onclick = async () => {
-  $('ab-msg').textContent = '检查中…';
+  text('ab-msg', '检查中…');
   $('btn-upgrade').hidden = true;
   $('ab-notes').hidden = true;
+  $('up-wrap').hidden = true;
   upManifest = null;
   try {
     const r = await post('/api/update/check', {});
     if (r.has_update) {
       upManifest = r;
-      $('ab-msg').textContent = '发现新版本 v' + r.version + '（当前 v' + r.current + '）';
-      $('ab-new').textContent = 'v' + r.version;
+      text('ab-msg', '有新版 v' + r.version + '，当前 v' + r.current);
+      text('ab-new', 'v' + r.version);
       $('btn-upgrade').hidden = false;
       if (r.notes) {
         $('ab-notes').hidden = false;
         $('ab-notes').textContent = r.notes;
       }
     } else {
-      $('ab-msg').textContent = '已是最新版本 v' + r.current;
+      text('ab-msg', '已经是最新的 v' + r.current);
     }
   } catch (e) {
-    $('ab-msg').textContent = '检查失败：' + e.message;
+    text('ab-msg', '检查失败：' + e.message);
   }
 };
+
+/* 升级进度：后端按阶段 + 下载字节数算百分比 */
+function setUp(pct, stage, showBar = true) {
+  if (showBar) $('up-wrap').hidden = false;
+  text('up-pct', Math.max(0, Math.min(100, Math.round(pct))) + '%');
+  text('up-stage', stage || '');
+  $('up-bar').style.width = Math.max(0, Math.min(100, pct)) + '%';
+}
+
+async function pollProgress() {
+  let lastPct = 0;
+  for (let i = 0; i < 600; i++) {
+    if (upStop) return true;
+    let p = null;
+    try {
+      p = await api('/api/update/progress');
+    } catch (e) {
+      // 服务正在重启：接口断了很正常，保持当前进度继续等
+      await sleep(700);
+      continue;
+    }
+    if (p && p.active) {
+      lastPct = p.percent || lastPct;
+      setUp(lastPct, p.stage);
+    }
+    if (p && p.error) {
+      text('ab-msg', '升级失败：' + p.error);
+      $('btn-upgrade').disabled = false;
+      return false;
+    }
+    await sleep(600);
+  }
+  return true;
+}
 
 // 重启期间接口会断，轮询到新版本号就自动刷新页面
 function waitRestart(target) {
@@ -434,58 +576,65 @@ function waitRestart(target) {
       const v = await api('/api/version');
       if (!target || v.version === target) {
         clearInterval(timer);
-        if (typeof location !== 'undefined') location.reload();
+        setUp(100, '已更新，正在重新加载…');
+        setTimeout(() => { if (typeof location !== 'undefined') location.reload(); }, 700);
         return;
       }
     } catch (e) { /* 正在重启，正常 */ }
-    if (n > 40) {
+    if (n > 60) {
       clearInterval(timer);
-      $('ab-msg').textContent = '等太久了，请手动刷新页面';
+      text('ab-msg', '等太久了，请手动刷新页面');
     }
   }, 1500);
 }
 
 $('btn-upgrade').onclick = async () => {
   if (!upManifest) return;
-  if (!confirm('会用新版本替换程序代码并重启采集器（约 5 秒），确定升级？')) return;
+  if (!confirm('会用新版本替换程序并重启采集器（约 5 秒），确定升级？')) return;
   $('btn-upgrade').disabled = true;
-  $('ab-msg').textContent = '正在下载并安装…';
+  text('ab-msg', '');
+  setUp(2, '准备下载');
+  upStop = false;
+  pollProgress();
   try {
     await post('/api/update/apply', upManifest);
   } catch (e) {
-    $('ab-msg').textContent = '升级失败：' + e.message;
+    upStop = true;
+    text('ab-msg', '升级失败：' + e.message);
     $('btn-upgrade').disabled = false;
     return;
   }
-  $('ab-msg').textContent = '已安装 v' + upManifest.version + '，正在重启…';
+  upStop = true;
+  setUp(100, '正在重启…');
   waitRestart(upManifest.version);
 };
 
 $('btn-rollback').onclick = async () => {
-  if (!confirm('回滚会用上次的备份覆盖当前代码并重启，确定？')) return;
-  $('ab-rb-msg').textContent = '正在回滚…';
+  if (!confirm('回滚会用上次的备份覆盖当前程序并重启，确定？')) return;
+  text('ab-rb-msg', '正在回滚…');
   try {
     await post('/api/update/rollback');
   } catch (e) {
-    $('ab-rb-msg').textContent = '回滚失败：' + e.message;
+    text('ab-rb-msg', '回滚失败：' + e.message);
     return;
   }
-  $('ab-rb-msg').textContent = '已回滚，正在重启…';
+  text('ab-rb-msg', '已回滚，正在重启…');
   waitRestart(null);
 };
 
 /* ---------- 日志 ---------- */
 async function loadLogs() {
-  if (!document.querySelector('#tab-logs.active') && !$('log-auto').checked) return;
+  if (!$('tab-logs').classList.contains('active') && !$('log-auto').checked) return;
   try {
     const r = await api('/api/logs?n=120');
-    $('logs').textContent = r.logs.map((l) => l.t + '  ' + l.msg).join('\n') || '—';
+    const rows = (r.logs || []).map((l) => l.t + '  ' + l.msg);
+    $('logs').textContent = rows.join('\n') || '—';
   } catch (e) { /* ignore */ }
 }
 $('log-auto').onchange = () => { if ($('log-auto').checked) loadLogs(); };
 
-/* ---------- 定时刷新 ---------- */
-// 首屏刷一次，未登录时 syncLoginView 会自动申请二维码
+/* ---------- 启动 ---------- */
+showTab((location.hash || '').replace('#', ''), false);
 refreshStatus();
 setInterval(refreshStatus, 2000);
 setInterval(() => { if ($('log-auto').checked) loadLogs(); }, 3000);

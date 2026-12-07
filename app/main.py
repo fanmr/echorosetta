@@ -248,6 +248,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, api_status())
         if p == "/api/version":
             return self._send(200, api_version())
+        if p == "/api/update/progress":
+            return self._send(200, updater.progress())
         if p == "/api/devices":
             return self._send(200, api_devices())
         if p == "/api/login/qr.png":

@@ -73,6 +73,67 @@ def is_newer(remote, local=None):
     return _vkey(remote) > _vkey(local or __version__)
 
 
+# ---------------- 进度 ----------------
+# 升级过程只有几十秒，前端每 0.6 秒问一次就够。只存内存：
+# 进程一重启（升级的最后一步）就清零，正好表示「这一轮结束了」。
+_PROGRESS = {"active": False, "percent": 0, "stage": "", "error": ""}
+_PROGRESS_LOCK = threading.Lock()
+
+
+def _set_progress(percent=None, stage=None, active=None, error=None):
+    with _PROGRESS_LOCK:
+        if percent is not None:
+            _PROGRESS["percent"] = int(max(0, min(100, percent)))
+        if stage is not None:
+            _PROGRESS["stage"] = stage
+        if active is not None:
+            _PROGRESS["active"] = bool(active)
+            if active:
+                _PROGRESS["error"] = ""
+        if error is not None:
+            _PROGRESS["error"] = error
+            _PROGRESS["active"] = False
+
+
+def progress():
+    """给前端看的进度快照。"""
+    with _PROGRESS_LOCK:
+        return dict(_PROGRESS)
+
+
+def _download(url, dest, lo=10, hi=70):
+    """边下边报进度：有 Content-Length 就按字节换算，没有就停在 hi 之前。"""
+    if not str(url).lower().startswith(("http://", "https://")):
+        raise ValueError("更新源必须是 http(s) 地址")
+    req = urllib.request.Request(url, headers={
+        "User-Agent": UA, "Accept": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=90) as r:
+        total = int(r.headers.get("Content-Length") or 0)
+        got = 0
+        with open(dest, "wb") as f:
+            while True:
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                got += len(chunk)
+                if got > MAX_BYTES:
+                    raise ValueError("发布包过大（>%dMB）" % (MAX_BYTES // 1024 // 1024))
+                f.write(chunk)
+                if total:
+                    # 留 1% 给「写完文件」这一下，进度条不会停在 70% 不动
+                    _set_progress(lo + (hi - lo - 1) * got / total)
+    return got
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+
 # ---------------- 取数据 ----------------
 def _get(url, timeout=20, limit=MAX_BYTES):
     if not str(url).lower().startswith(("http://", "https://")):
@@ -192,49 +253,59 @@ def apply(manifest):
 
     os.makedirs(WORK, exist_ok=True)
     pkg_path = os.path.join(WORK, "pkg.tar.gz")
-    blob = _get(url, timeout=90)
+    _set_progress(5, "准备下载", active=True)
+    try:
+        _set_progress(10, "正在下载")
+        _download(url, pkg_path)
+        _set_progress(71, "正在校验")
 
-    want = (manifest.get("sha256") or "").lower()
-    if not want and manifest.get("sha_file"):
+        want = (manifest.get("sha256") or "").lower()
+        if not want and manifest.get("sha_file"):
+            try:
+                want = _get(_github_url(manifest["sha_file"]), timeout=20,
+                            limit=4096).decode().split()[0].lower()
+            except Exception:
+                want = ""
+        got = _sha256_file(pkg_path)
+        if want and want != got:
+            raise ValueError("校验失败：期望 %s…，实际 %s…" % (want[:12], got[:12]))
+
+        _set_progress(78, "正在解压")
+        stage = tempfile.mkdtemp(prefix="stage-", dir=WORK)
         try:
-            want = _get(_github_url(manifest["sha_file"]), timeout=20,
-                        limit=4096).decode().split()[0].lower()
-        except Exception:
-            want = ""
-    got = hashlib.sha256(blob).hexdigest()
-    if want and want != got:
-        raise ValueError("校验失败：期望 %s…，实际 %s…" % (want[:12], got[:12]))
-    with open(pkg_path, "wb") as f:
-        f.write(blob)
+            with tarfile.open(pkg_path) as tf:
+                # filter="data" 会拒绝绝对路径和 .. 穿越，3.12 起支持
+                tf.extractall(stage, filter="data")
+            root = _find_pkg_root(stage)
 
-    stage = tempfile.mkdtemp(prefix="stage-", dir=WORK)
-    try:
-        with tarfile.open(pkg_path) as tf:
-            # filter="data" 会拒绝绝对路径和 .. 穿越，3.12 起支持
-            tf.extractall(stage, filter="data")
-        root = _find_pkg_root(stage)
+            _set_progress(84, "正在备份当前版本")
+            # 备份现有代码，失败要能退回去
+            old = os.path.join(APP_ROOT, PKG)
+            bk = os.path.join(WORK, "backup", time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(bk, exist_ok=True)
+            shutil.copytree(old, os.path.join(bk, PKG), symlinks=True,
+                            ignore=shutil.ignore_patterns("__pycache__"))
 
-        # 备份现有代码，失败要能退回去
-        old = os.path.join(APP_ROOT, PKG)
-        bk = os.path.join(WORK, "backup", time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(bk, exist_ok=True)
-        shutil.copytree(old, os.path.join(bk, PKG), symlinks=True,
-                        ignore=shutil.ignore_patterns("__pycache__"))
+            _set_progress(92, "正在写入新版本")
+            new = os.path.join(root, PKG) if os.path.isdir(os.path.join(root, PKG)) else root
+            _sync_tree(new, old)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
 
-        new = os.path.join(root, PKG) if os.path.isdir(os.path.join(root, PKG)) else root
-        _sync_tree(new, old)
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-
-    info = {"from": __version__, "to": manifest.get("version") or "",
-            "at": int(time.time()), "backup": bk,
-            "sha256": got, "source": manifest.get("source") or ""}
-    try:
-        with open(_last_path(), "w", encoding="utf-8") as f:
-            json.dump(info, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
-    return info
+        _set_progress(97, "正在记录版本")
+        info = {"from": __version__, "to": manifest.get("version") or "",
+                "at": int(time.time()), "backup": bk,
+                "sha256": got, "source": manifest.get("source") or ""}
+        try:
+            with open(_last_path(), "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        _set_progress(100, "完成，正在重启")
+        return info
+    except Exception as exc:
+        _set_progress(0, "升级失败", error=str(exc)[:200])
+        raise
 
 
 def rollback():
@@ -243,15 +314,23 @@ def rollback():
     src = os.path.join(bk, PKG)
     if not bk or not os.path.isdir(src):
         raise ValueError("没有可用的备份，无法回滚")
-    _sync_tree(src, os.path.join(APP_ROOT, PKG))
-    info = {"from": info.get("to") or "", "to": info.get("from") or __version__,
-            "at": int(time.time()), "backup": ""}
+    _set_progress(10, "正在找回备份", active=True)
     try:
-        with open(_last_path(), "w", encoding="utf-8") as f:
-            json.dump(info, f, ensure_ascii=False, indent=2)
-    except OSError:
-        pass
-    return info
+        _set_progress(55, "正在写回旧版本")
+        _sync_tree(src, os.path.join(APP_ROOT, PKG))
+        info = {"from": info.get("to") or "", "to": info.get("from") or __version__,
+                "at": int(time.time()), "backup": ""}
+        _set_progress(95, "正在记录版本")
+        try:
+            with open(_last_path(), "w", encoding="utf-8") as f:
+                json.dump(info, f, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+        _set_progress(100, "完成，正在重启")
+        return info
+    except Exception as exc:
+        _set_progress(0, "回滚失败", error=str(exc)[:200])
+        raise
 
 
 # ---------------- 重启 ----------------

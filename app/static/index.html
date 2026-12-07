@@ -2,209 +2,329 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>EchoRosetta · 小爱对话采集</title>
-<meta name="description" content="把小爱音箱听到的对话采集下来，输出为 JSONL 或 Webhook，可选由 Home Assistant 接管非米家设备。">
-<meta name="theme-color" content="#101A2C">
+<meta name="description" content="把小爱音箱听到的对话采集下来，保存到本机或推送到你的系统，可选由 Home Assistant 接管非米家设备。">
+<meta name="theme-color" content="#070C15">
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="alternate icon" href="/static/favicon-32.png" sizes="32x32">
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
+<div class="ambient" aria-hidden="true"></div>
+
 <header>
-  <div class="brand">
-    <img class="logo" src="/static/logo.svg" alt="EchoRosetta" width="36" height="36">
-    <span class="dot" id="dot"></span>
+  <a class="brand" href="#status" id="brand">
+    <img class="logo" src="/static/logo.svg" alt="" width="34" height="34">
     <strong>EchoRosetta</strong>
-    <span class="sub">小爱对话 → 你的系统</span>
-  </div>
-  <nav>
-    <button class="tab active" data-tab="status">状态</button>
-    <button class="tab" data-tab="login">登录</button>
-    <button class="tab" data-tab="device">音箱</button>
-    <button class="tab" data-tab="config">设置</button>
-    <button class="tab" data-tab="logs">日志</button>
-    <button class="tab" data-tab="about">关于</button>
+  </a>
+  <nav id="nav">
+    <button class="tab active" data-tab="status">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h3l2.5-7 4 14 3-9 2 2h3.5"/></svg>
+      <span>状态</span>
+    </button>
+    <button class="tab" data-tab="login">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.5" r="3.6"/><path d="M5 20c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6"/></svg>
+      <span>登录</span>
+    </button>
+    <button class="tab" data-tab="device">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="3" width="12" height="18" rx="3.4"/><path d="M9.5 8.5h5M9.5 12h5"/><circle cx="12" cy="16.6" r="1.1"/></svg>
+      <span>音箱</span>
+    </button>
+    <button class="tab" data-tab="config">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h4M12 17h8"/><circle cx="15" cy="7" r="2.1"/><circle cx="10" cy="17" r="2.1"/></svg>
+      <span>设置</span>
+    </button>
+    <button class="tab" data-tab="logs">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 6h14M5 11h14M5 16h9"/></svg>
+      <span>日志</span>
+    </button>
+    <button class="tab" data-tab="about">
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.4"/><path d="M12 11v5.4M12 7.9v.2"/></svg>
+      <span>关于</span>
+    </button>
   </nav>
 </header>
 
 <main>
-  <!-- 状态 -->
+  <!-- ───────── 状态 ───────── -->
   <section id="tab-status" class="tab-panel active">
-    <div class="cards">
-      <div class="card">
-        <div class="label">采集状态</div>
-        <div class="value" id="st-state">—</div>
-        <div class="hint" id="st-detail"></div>
+    <div class="page-head">
+      <h1>状态</h1>
+      <p id="st-sub">正在读取…</p>
+    </div>
+
+    <div class="card hero">
+      <div class="hero-top">
+        <span class="pill" id="st-pill"><span class="dot" id="dot"></span><span id="st-state">—</span></span>
+        <span class="hero-where" id="st-device">—</span>
       </div>
-      <div class="card">
-        <div class="label">账号</div>
-        <div class="value" id="st-user">未登录</div>
-        <div class="hint" id="st-token"></div>
+
+      <div class="metrics">
+        <div class="metric"><b id="st-today">0</b><span>今天听到</span></div>
+        <div class="metric"><b id="st-pushed">0</b><span>已推送</span></div>
+        <div class="metric"><b id="st-gap">—</b><span>每台间隔（秒）</span></div>
       </div>
-      <div class="card">
-        <div class="label">音箱</div>
-        <div class="value" id="st-device">未选择</div>
-        <div class="hint" id="st-hw"></div>
-        <div class="hint" id="st-pace"></div>
-      </div>
-      <div class="card">
-        <div class="label">今日入库 / 本次推送</div>
-        <div class="value" id="st-count">0 / 0</div>
-        <div class="hint" id="st-lastok"></div>
+
+      <div class="actions">
+        <button class="primary" id="btn-start">启动采集</button>
+        <button class="ghost" id="btn-stop" disabled>停止</button>
       </div>
     </div>
 
-    <div class="card wide">
-      <div class="label">最后一条</div>
-      <pre id="st-last" class="mono">—</pre>
+    <div class="card">
+      <div class="card-head">
+        <h2>刚刚听到</h2>
+        <span class="muted" id="st-when"></span>
+      </div>
+      <div id="st-chat" class="chat">
+        <p class="empty">还没有听到对话。对着音箱说一句试试。</p>
+      </div>
     </div>
 
-    <div class="row">
-      <button class="primary" id="btn-start">启动采集</button>
-      <button class="ghost" id="btn-stop" disabled>停止采集</button>
+    <div class="card rows">
+      <div class="row-item"><span>账号</span><b id="st-user">未登录</b></div>
+      <div class="row-item"><span>令牌</span><b id="st-token">—</b></div>
+      <div class="row-item"><span>节奏</span><b id="st-pace">—</b></div>
+      <div class="row-item"><span>最近一次成功</span><b id="st-lastok">—</b></div>
+      <div class="row-item" id="st-err-row" hidden><span>最近出错</span><b id="st-err" class="bad"></b></div>
     </div>
   </section>
 
-  <!-- 登录 -->
+  <!-- ───────── 登录 ───────── -->
   <section id="tab-login" class="tab-panel">
-    <div class="card wide">
-      <div class="label">小米账号</div>
+    <div class="page-head">
+      <h1>登录</h1>
+      <p>用米家 App 扫码，不碰账号密码。</p>
+    </div>
 
-      <!-- 已登录：只显示账号和按钮，不出码 -->
+    <div class="card">
+      <!-- 已登录 -->
       <div class="login-done" id="login-done" hidden>
-        <div class="value" id="lg-user">已登录</div>
-        <div class="hint" id="lg-token"></div>
-        <p class="hint">换账号、或令牌失效采集报错时，点「重新登录」再扫一次。
-          新账号扫码成功之前，当前登录状态不受影响。</p>
-        <div class="row">
+        <div class="login-who">
+          <div class="avatar" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="8.5" r="3.6"/><path d="M5 20c.8-3.6 3.6-5.6 7-5.6s6.2 2 7 5.6"/></svg>
+          </div>
+          <div>
+            <b id="lg-user">已登录</b>
+            <div class="muted" id="lg-token"></div>
+          </div>
+        </div>
+        <p class="note">换账号、或者令牌失效采集报错时，点「重新登录」再扫一次。
+          新账号扫码成功之前，当前登录不受影响。</p>
+        <div class="actions">
           <button class="primary" id="btn-relogin">重新登录</button>
           <button class="ghost" id="btn-logout">退出登录</button>
         </div>
       </div>
 
-      <!-- 扫码：未登录时自动出现；已登录时点「重新登录」才出现 -->
+      <!-- 扫码 -->
       <div id="login-qr" hidden>
-        <p class="hint">用<b>米家 App</b> 或小米账号 App 扫描下方二维码，在手机上确认。二维码 5 分钟内有效。</p>
+        <p class="note">用<b>米家 App</b> 或小米账号 App 扫描二维码，在手机上确认。</p>
         <div class="qr-wrap">
           <div id="qr"></div>
           <div class="qr-side">
-            <div class="value" id="qr-state">—</div>
-            <div class="hint" id="qr-msg">正在申请二维码…</div>
-            <button class="primary" id="btn-qr">刷新二维码</button>
-            <button class="ghost small" id="btn-cancel" hidden>取消</button>
+            <div class="qr-state" id="qr-state">—</div>
+            <div class="muted" id="qr-msg">正在申请二维码…</div>
+            <div class="actions">
+              <button class="primary" id="btn-qr">刷新二维码</button>
+              <button class="ghost small" id="btn-cancel" hidden>取消</button>
+            </div>
           </div>
         </div>
       </div>
     </div>
   </section>
 
-  <!-- 设备 -->
+  <!-- ───────── 音箱 ───────── -->
   <section id="tab-device" class="tab-panel">
-    <div class="card wide">
-      <div class="label">要采集的音箱（可多选）</div>
-      <p class="hint">勾上的都会采集。台与台之间的间隔由「轮询间隔 ÷ 台数」自动算，
-        不用手动调：两台时每 0.75 秒换一台、五台时每 0.3 秒换一台（默认 1.5 秒）。</p>
-      <div class="row">
-        <button class="ghost" id="btn-refresh-dev">刷新列表</button>
-        <span class="hint" id="dev-sum">—</span>
+    <div class="page-head">
+      <h1>音箱</h1>
+      <p>打开哪几台，就采哪几台。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2 id="dev-sum">—</h2>
+        <button class="ghost small" id="btn-refresh-dev">刷新列表</button>
       </div>
       <ul class="dev-list" id="dev-list"><li class="empty">还没有加载</li></ul>
+      <p class="note">台与台之间自动错开：设的间隔是「每台多久看一次」，两台就各占一半，
+        不用手动调。</p>
     </div>
   </section>
 
-  <!-- 设置 -->
+  <!-- ───────── 设置 ───────── -->
   <section id="tab-config" class="tab-panel">
-    <div class="card wide">
-      <div class="label">采集</div>
-      <div class="form">
-        <label>轮询间隔（秒）
-          <input type="number" id="cf-interval" min="1" max="60" step="0.5">
-          <span class="hint">「每台音箱多久被轮询一次」，默认 1.5 秒，建议不低于 1。
-            多台时这个时间会平均摊给各台（间隔 ÷ 台数），所以选了多台不用往上调；
-            接口慢或台数很多时，一轮跑不完会自动顺延，状态页能看到实际每轮耗时</span>
+    <div class="page-head">
+      <h1>设置</h1>
+      <p>点开每一项改，改完记得保存。</p>
+    </div>
+
+    <!-- 采集频率 -->
+    <div class="card set" data-set>
+      <button class="set-head" type="button">
+        <span class="set-ico">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4"/><path d="M12 7.6V12l3 1.8"/></svg>
+        </span>
+        <span class="set-text"><b>采集频率</b><small>隔多久问一次音箱</small></span>
+        <span class="set-val" id="cf-interval-val">—</span>
+        <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+      </button>
+      <div class="set-body">
+        <label class="field">
+          <span>每台间隔（秒）</span>
+          <input type="number" id="cf-interval" min="1" max="60" step="0.5" inputmode="decimal">
         </label>
-        <label>每次拉取条数
-          <input type="number" id="cf-limit" min="1" max="50" step="1">
-          <span class="hint">默认 10，一次拉太多没有意义</span>
-        </label>
+        <p class="note">默认 1.5 秒，和真人对话的节奏差不多。接口慢或者台数多时，
+          一轮跑不完会自动顺延，状态页能看到实际节奏。</p>
       </div>
     </div>
 
-    <div class="card wide">
-      <div class="label">输出 · 本地文件</div>
-      <div class="form">
-        <label class="inline"><input type="checkbox" id="cf-jsonl"> 保存为 JSONL（data/records/heard-YYYY-MM-DD.jsonl）</label>
-      </div>
-    </div>
-
-    <div class="card wide">
-      <div class="label">输出 · Webhook</div>
-      <div class="form">
-        <label class="inline"><input type="checkbox" id="cf-wh"> 启用</label>
-        <label>地址
-          <input type="text" id="cf-wh-url" placeholder="http://192.168.1.10:8123/api/webhook/xxxx">
-          <span class="hint">每条对话 POST 一个 JSON：{"t","query","answer","rid"}</span>
+    <!-- 每次拉取条数 -->
+    <div class="card set" data-set>
+      <button class="set-head" type="button">
+        <span class="set-ico">
+          <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h11M4 17h7"/></svg>
+        </span>
+        <span class="set-text"><b>每次拉取</b><small>一次问音箱要几条记录</small></span>
+        <span class="set-val" id="cf-limit-val">—</span>
+        <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+      </button>
+      <div class="set-body">
+        <label class="field">
+          <span>条数</span>
+          <input type="number" id="cf-limit" min="1" max="50" step="1" inputmode="numeric">
         </label>
-      </div>
-      <div class="row">
-        <button class="ghost" id="btn-test">发送测试</button>
-        <span class="hint" id="test-msg"></span>
+        <p class="note">默认 10。一次要太多没有意义，小米那边一次也只给这么多。</p>
       </div>
     </div>
 
-    <div class="row">
+    <!-- 保存到本机 -->
+    <div class="card set" data-set>
+      <div class="set-head">
+        <button class="set-main" type="button">
+          <span class="set-ico">
+            <svg viewBox="0 0 24 24"><path d="M4.5 7.5A2.5 2.5 0 0 1 7 5h3.4l2 2H17a2.5 2.5 0 0 1 2.5 2.5v7A2.5 2.5 0 0 1 17 19H7a2.5 2.5 0 0 1-2.5-2.5z"/></svg>
+          </span>
+          <span class="set-text"><b>保存到本机</b><small>按天存成文件，随时能翻</small></span>
+          <span class="set-val" id="cf-jsonl-val">—</span>
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <label class="switch"><input type="checkbox" id="cf-jsonl" class="sw"><i></i></label>
+      </div>
+      <div class="set-body">
+        <p class="note">打开后，听到的每句话都会追加到当天的文件里，一天一个，
+          位置在：<code id="cf-jsonl-path">data/records/</code></p>
+      </div>
+    </div>
+
+    <!-- 推送到地址 -->
+    <div class="card set" data-set>
+      <div class="set-head">
+        <button class="set-main" type="button">
+          <span class="set-ico">
+            <svg viewBox="0 0 24 24"><path d="M5 12h13M13 6.5 18.5 12 13 17.5"/></svg>
+          </span>
+          <span class="set-text"><b>推送到地址</b><small>每条对话 POST 过去</small></span>
+          <span class="set-val" id="cf-wh-val">—</span>
+          <svg class="chev" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+        <label class="switch"><input type="checkbox" id="cf-wh" class="sw"><i></i></label>
+      </div>
+      <div class="set-body">
+        <label class="field">
+          <span>地址</span>
+          <input type="text" id="cf-wh-url" placeholder="http://192.168.1.10:8123/api/webhook/xxxx"
+                 autocomplete="off" spellcheck="false">
+        </label>
+        <p class="note">填你接收对话的地址，比如 Home Assistant 的 Webhook。
+          每条对话发一个 JSON，字段是 <code>t</code>、<code>query</code>、<code>answer</code>、<code>rid</code>、<code>device</code>。</p>
+        <div class="actions">
+          <button class="ghost small" id="btn-test">发送测试</button>
+          <span class="muted" id="test-msg"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="save-bar">
       <button class="primary" id="btn-save" disabled>保存设置</button>
-      <span class="hint" id="save-msg"></span>
+      <span class="muted" id="save-msg"></span>
     </div>
   </section>
 
-  <!-- 关于 -->
+  <!-- ───────── 日志 ───────── -->
+  <section id="tab-logs" class="tab-panel">
+    <div class="page-head">
+      <h1>日志</h1>
+      <p>运行时的流水账，出问题先看这里。</p>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>最近 120 行</h2>
+        <label class="switch inline">
+          <span class="muted">自动刷新</span>
+          <input type="checkbox" id="log-auto" class="sw" checked><i></i>
+        </label>
+      </div>
+      <pre id="logs" class="logs">—</pre>
+    </div>
+  </section>
+
+  <!-- ───────── 关于 ───────── -->
   <section id="tab-about" class="tab-panel">
-    <div class="card wide brand-card">
-      <img class="brand-logo" src="/static/logo-full.svg" alt="EchoRosetta" width="88" height="88">
-      <div class="brand-meta">
-        <div class="brand-name">EchoRosetta</div>
-        <div class="hint">小爱音箱听到的每一句话，都能变成你的指令</div>
+    <div class="page-head">
+      <h1>关于</h1>
+      <p>小爱音箱听到的每一句话，都能变成你的指令。</p>
+    </div>
+
+    <div class="card version-card">
+      <img class="brand-logo" src="/static/logo-full.svg" alt="" width="64" height="64">
+      <div>
+        <div class="ver-num" id="ab-ver">—</div>
+        <div class="muted" id="ab-meta"></div>
       </div>
     </div>
 
-    <div class="card wide">
-      <div class="label">版本</div>
-      <div class="value" id="ab-ver">—</div>
-      <div class="hint" id="ab-meta"></div>
-    </div>
-
-    <div class="card wide">
-      <div class="label">检查更新</div>
-      <div class="hint">从 GitHub Releases 获取最新版本：<span class="mono" id="ab-repo">—</span></div>
-      <div class="row">
+    <div class="card">
+      <div class="card-head">
+        <h2>版本更新</h2>
+        <span class="muted" id="ab-repo"></span>
+      </div>
+      <div class="actions">
         <button class="ghost" id="btn-check">检查更新</button>
         <button class="primary" id="btn-upgrade" hidden>升级到 <span id="ab-new">—</span></button>
-        <span class="hint" id="ab-msg"></span>
       </div>
-      <pre class="mono" id="ab-notes" hidden></pre>
+      <p class="muted" id="ab-msg"></p>
+
+      <!-- 升级进度 -->
+      <div class="up" id="up-wrap" hidden>
+        <div class="bar"><i id="up-bar"></i></div>
+        <div class="up-line">
+          <span id="up-stage">准备中</span>
+          <b id="up-pct">0%</b>
+        </div>
+      </div>
+
+      <pre id="ab-notes" hidden></pre>
     </div>
 
-    <div class="card wide" id="ab-last-card" hidden>
-      <div class="label">上次更新</div>
-      <div class="hint" id="ab-last"></div>
-      <div class="row">
+    <div class="card" id="ab-last-card" hidden>
+      <div class="card-head">
+        <h2>上次更新</h2>
+        <span class="muted" id="ab-last"></span>
+      </div>
+      <div class="actions">
         <button class="ghost small" id="btn-rollback">回滚到上一版本</button>
-        <span class="hint" id="ab-rb-msg"></span>
+        <span class="muted" id="ab-rb-msg"></span>
       </div>
     </div>
-  </section>
 
-  <!-- 日志 -->
-  <section id="tab-logs" class="tab-panel">
-    <div class="card wide">
-      <div class="row between">
-        <div class="label">运行日志</div>
-        <label class="inline small"><input type="checkbox" id="log-auto" checked> 自动刷新</label>
-      </div>
-      <pre id="logs" class="mono logs">—</pre>
+    <div class="card rows">
+      <div class="row-item"><span>运行方式</span><b id="ab-run">—</b></div>
+      <div class="row-item"><span>程序目录</span><b id="ab-dir">—</b></div>
     </div>
   </section>
 </main>
