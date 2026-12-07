@@ -23,6 +23,11 @@ CONFIRM_WORDS = ("好的", "好", "好呀", "好吧", "确定", "确认", "是�
                  "可以", "行", "嗯", "启动", "开始", "开吧", "执行", "确定启动")
 CONFIRM_TTL = 60      # 秒：这么久还没答，就当没这回事
 
+# 哪些动作要确认。「打开」不算——那只是通电，跟开灯一样；真正会动起来的是
+# 「启动」，真正会打断正在洗的是「关闭」。以前只看「开」，说「打开洗衣机」也会
+# 被拦下来问「确定要启动吗」，用户答完机器真开始洗了。
+CONFIRM_VERBS = (control.VERB_START, control.VERB_OFF)
+
 # 反问「要 A，还是 B」也要记住，等用户答一句名字（「洗干」）再执行。
 # 用户不会答「好的」—— 问的是哪一台，答的自然就是名字。
 CHOICE_TTL = 60       # 秒
@@ -420,6 +425,10 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict) -> Non
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "no_verb"})
         return
+    # 说「启动」时目标常常落在「电源」实体上，先换成同设备的「启停」，
+    # 否则下面按设备+动作比对会跟 pending 里记的那台对不上，明明是同一次确认又问一遍。
+    if verb == control.VERB_START:
+        entity_id = _start_target(hass, entity_id, candidates)
 
     # 同一台设备、同一个动作再说一遍 = 同意执行。
     # 用户听到「要启动吗」之后多半会换个说法重复（「打开富士洗衣机」→
@@ -446,6 +455,11 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
             "query": query, "entity_id": entity_id, "reason": "mi_device"})
         return
 
+    # 说「启动」时真正要按的是「启停」那个键。名字匹配常常落在「电源」上
+    # （用户只说「洗衣机」时默认选电源），只开电源机器并不转，等于没启动。
+    if verb == control.VERB_START:
+        entity_id = _start_target(hass, entity_id, opts.get(CONF_ENTITIES) or [])
+
     domain = entity_id.split(".", 1)[0]
     state = hass.states.get(entity_id)
     if state is None:
@@ -458,34 +472,78 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "unsupported"})
         return
-    service, extra = planned
 
     # 记下「这一句已经被接管」—— 8 秒内再来同句（另一台也听到了）只停嘴。
     # 放在动作之前：两台记录相隔 1~2 秒，先占位才拦得住。
     _remember(info, key or _norm_query(query), time.time())
 
-    # ② 需要二次确认的实体（如洗衣机启停）：先问一句，不动作
-    if entity_id in (opts.get(CONF_CONFIRM) or []) and verb == control.VERB_ON:
+    # ② 要二次确认的实体（洗衣机启停 / 电源）：先问一句，不动作。
+    # 只拦「启动」和「关闭」——「打开」只是通电，跟开灯一样；以前连打开都拦，
+    # 问的还是「确定要启动吗」，用户答完机器真开始洗了，跟他说的不是一回事。
+    if _needs_confirm(hass, entity_id, opts) and verb in CONFIRM_VERBS:
         name = control.display_name(hass, entity_id)
         info["pending"] = {"entity_id": entity_id, "ts": time.time(),
                            "speaker": speaker, "notify": notify,
-                           "key": key, "verb": verb, "query": query, "name": name}
+                           "key": key, "verb": verb, "value": value, "query": query,
+                           "name": name}
         # 不能说「回一句好的」：小爱的对话记录只收**有意图**的话，纯「好的」
         # 多半根本不记（翻遍记录没一句「好的」），支持连续对话的音箱上它还会
         # 顺着上一句接着答「先去米家绑定设备吧」。让用户再说一遍原话 —— 这句
         # 一定进记录，也一定能被认出来；不支持连续对话的音箱本来也得再喊一声。
-        await _hush_and_say(hass, speaker, notify,
-                            "确定要启动%s吗？要启动，就再说一遍刚才那句" % name, info)
+        await _hush_and_say(hass, speaker, notify, control.ask_text(verb, name), info)
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "need_confirm"})
         return
 
-    await _hush_and_say(hass, speaker, notify,
-                        control.confirm_text(domain, verb, value, state), info)
+    await _execute(hass, opts, info, entity_id=entity_id, verb=verb, value=value,
+                   query=query, device=device, speaker=speaker, notify=notify,
+                   state=state, planned=planned)
+
+
+async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: str,
+                   verb: str, value, query: str, device=None, speaker, notify,
+                   state=None, planned=None) -> None:
+    """真正下发：按「说干嘛就干嘛」执行 plan 出来的那个服务，不擅自升级动作。
+
+    以前这里写死 `switch.turn_on`：确认完先开电源、2 秒后按启停，不管用户说的是
+    「打开」还是「启动」。现在只有「启动」才补开电源（启停键本来就要通电），
+    打开就只打开，关闭就只关闭；顺带也支持了确认清单里的 light / climate 等域。
+    """
+    domain = entity_id.split(".", 1)[0]
+    if state is None:
+        state = hass.states.get(entity_id)
+    if state is None:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "entity_missing"})
+        return
+    if planned is None:
+        planned = control.plan(domain, verb, value, state)
+    if not planned:
+        hass.bus.async_fire("echorosetta_skipped", {
+            "query": query, "entity_id": entity_id, "reason": "unsupported"})
+        return
+    service, extra = planned
+    name = control.display_name(hass, entity_id)
 
     attrs = state.attributes
     before = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
               attrs.get("percentage"))
+
+    await _hush_and_say(hass, speaker, notify,
+                        control.confirm_text(domain, verb, value, state), info)
+
+    # 「启动」启停键之前先把同一台设备的电源打开（洗衣机是电源 + 启停两个开关）。
+    # 这是「启动」的前提，不是擅自加戏：只开电源机器不会转。
+    pwr = None
+    if verb == control.VERB_START:
+        pwr = _sibling_power(hass, entity_id, opts.get(CONF_ENTITIES) or [])
+        if pwr:
+            try:
+                await hass.services.async_call(
+                    "switch", "turn_on", {"entity_id": pwr}, blocking=True)
+                await asyncio.sleep(2)
+            except Exception as exc:      # noqa: BLE001
+                _LOGGER.error("开电源 %s 失败: %s", pwr, exc)
 
     svc_domain, svc_name = service.split(".", 1)
     try:
@@ -495,20 +553,25 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
         _LOGGER.error("调用 %s 失败: %s", service, exc)
         hass.bus.async_fire("echorosetta_action", {
             "query": query, "entity_id": entity_id, "service": service, "error": str(exc)})
+        # 失败也得吭声，不然用户以为动了
+        await _hush_and_say(hass, speaker, notify, "%s没响应" % name, info)
         return
 
     hass.bus.async_fire("echorosetta_action", {
         "query": query, "entity_id": entity_id, "service": service,
         "data": extra, "verb": verb, "device": device or {}, "speaker": speaker,
+        "power": pwr,
     })
 
     delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
     if delay > 0:
-        hass.async_create_task(_verify(hass, entity_id, service, before, delay))
+        hass.async_create_task(
+            _verify(hass, entity_id, service, before, delay, speaker, notify))
 
 
-async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, delay: float) -> None:
-    """执行后回查：状态或关键属性没变就发事件（可选再补一句没响应）。"""
+async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, delay: float,
+                  speaker=None, notify=None) -> None:
+    """执行后回查：状态或关键属性没变就发事件，并在那台音箱上说一句没响应。"""
     await asyncio.sleep(delay)
     state = hass.states.get(entity_id)
     if state is None:
@@ -524,6 +587,8 @@ async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, del
     if not ok:
         _LOGGER.warning("%s 执行 %s 后 %.1f 秒状态未变化，可能设备没响应",
                         entity_id, service, delay)
+        await _hush_and_say(hass, speaker, notify,
+                            "%s没响应" % control.display_name(hass, entity_id), None)
 
 
 def _remember(info, key, now):
@@ -582,46 +647,82 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
             _LOGGER.debug("补句失败: %s", exc)
 
 
-def _sibling_power(hass, entity_id, candidates):
-    """同一台设备上有没有「电源」开关（洗衣机是电源 + 启停两个开关）。"""
+def _device_switches(hass, entity_id):
+    """同一台设备上的所有 switch（含没加进接管清单的）。
+
+    洗衣机的「电源」「启停」是同一台设备的两个开关，用户往往只把其中一个加进清单。
+    说「启动」要按启停键、按启停前要开电源，都得以设备为单位找，不能只看清单。
+    """
     from homeassistant.helpers import entity_registry as er
 
-    reg = er.async_get(hass)
-    me = reg.async_get(entity_id)
-    if not me or not me.device_id:
-        return None
-    for cand in candidates or []:
+    try:
+        reg = er.async_get(hass)
+        me = reg.async_get(entity_id)
+        did = getattr(me, "device_id", None)
+        if not did:
+            return []
+        return [e.entity_id for e in reg.entities.values()
+                if e.device_id == did and e.domain == "switch" and not e.disabled_by]
+    except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也别耽误执行
+        _LOGGER.debug("查同设备开关失败: %s", exc)
+        return []
+
+
+def _raw_name(hass, entity_id):
+    """原始实体名。control.display_name 会把「启停」「电源」当尾巴削掉，比不了角色。"""
+    state = hass.states.get(entity_id)
+    return str((state.attributes.get("friendly_name") if state else "") or "")
+
+
+def _sibling_power(hass, entity_id, candidates=None):
+    """同一台设备上的「电源」开关（洗衣机是电源 + 启停两个开关）。"""
+    for cand in _device_switches(hass, entity_id):
         if cand == entity_id:
             continue
-        other = reg.async_get(cand)
-        if not other or other.device_id != me.device_id:
-            continue
-        state = hass.states.get(cand)
-        name = (state.attributes.get("friendly_name") if state else "") or ""
-        if "电源" in name:
+        if "电源" in _raw_name(hass, cand):
             return cand
     return None
 
 
+def _start_target(hass, entity_id, candidates=None):
+    """说「启动」时该按的实体：同一台设备上的「启停」开关。
+
+    用户只说「洗衣机」时，名字匹配默认落到「电源」上（它是这台设备的主实体），
+    可只开电源机器不会转 —— 用户说的「启动」就落空了。启停键找不到就照原样，
+    插座、电热毯这种只有一个开关的设备本来就没有启停键。
+    """
+    if not str(entity_id).startswith("switch."):
+        return entity_id
+    if "启停" in _raw_name(hass, entity_id):
+        return entity_id
+    for cand in _device_switches(hass, entity_id):
+        if cand != entity_id and "启停" in _raw_name(hass, cand):
+            return cand
+    return entity_id
+
+
+def _needs_confirm(hass, entity_id, opts):
+    """要确认吗：这个实体，或同一台设备上的任一实体，在确认清单里。
+
+    清单里通常填的是「电源」，而「启动」落在「启停」上 —— 只按实体比会漏。
+    """
+    ids = opts.get(CONF_CONFIRM) or []
+    if entity_id in ids:
+        return True
+    if not str(entity_id).startswith("switch."):
+        return False          # 只有开关才有「电源/启停」这种同设备双实体
+    mine = set(_device_switches(hass, entity_id))
+    return any(c in mine for c in ids)
+
+
 async def _run_confirmed(hass: HomeAssistant, opts: dict, pend: dict,
                          info: dict | None = None) -> None:
-    """确认后真正执行：先开同设备电源（如果有），再按启停。
+    """确认后执行 —— 就是按当初那句说的做，动作、参数都沿用 pending 里存的。
 
     打断/补句沿用「当初问这句的那台音箱」，别因为 60 秒内换了房间就改到别处说。
+    「启动」才补开电源（启停键本来就要通电），「关闭」就只关闭。
     """
-    entity_id = pend["entity_id"]
-    await _hush_and_say(hass, pend.get("speaker"), pend.get("notify"), "好的，开始", info)
-    pwr = _sibling_power(hass, entity_id, opts.get(CONF_ENTITIES) or [])
-    try:
-        if pwr:
-            await hass.services.async_call(
-                "switch", "turn_on", {"entity_id": pwr}, blocking=True)
-            await asyncio.sleep(2)
-        await hass.services.async_call(
-            "switch", "turn_on", {"entity_id": entity_id}, blocking=True)
-    except Exception as exc:
-        _LOGGER.error("确认执行失败 %s: %s", entity_id, exc)
-        return
-    hass.bus.async_fire("echorosetta_action", {
-        "query": "(二次确认)", "entity_id": entity_id,
-        "service": "switch.turn_on", "data": {"power": pwr}, "verb": control.VERB_ON})
+    await _execute(hass, opts, info or {}, entity_id=pend["entity_id"],
+                   verb=pend.get("verb") or control.VERB_ON,
+                   value=pend.get("value"), query=pend.get("query") or "(二次确认)",
+                   speaker=pend.get("speaker"), notify=pend.get("notify"))

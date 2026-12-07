@@ -356,9 +356,9 @@ check("两台一样像 → 反问，且不执行", not any(
 check("反问后 8 秒内另一台同句只停嘴（不再问一遍）",
       bool((h.data.get("echorosetta") or {}).get("e1", {}).get("recent_queries")), h.data)
 
-h = asyncio.run(run("打开洗干", "客厅音箱", [SPK], {"confirm_entities": [WASH_DRY]}))
+h = asyncio.run(run("启动洗干", "客厅音箱", [SPK], {"confirm_entities": [WASH_DRY]}))
 pend = (h.data.get("echorosetta") or {}).get("e1", {}).get("pending")
-check("二次确认仍然生效（洗干 → 先问）", bool(pend), h.data)
+check("二次确认仍然生效（启动洗干 → 先问）", bool(pend), h.data)
 
 print("\n== 二次确认：小爱只记「有意图的话」==")
 
@@ -389,27 +389,27 @@ def pend_of(h):
 
 # 北卧不支持连续对话：用户必须再喊一次唤醒词。小爱会把「小爱同学」单独记一条
 # （实测答案「嗯，你说」），这条以前一到就把 pending 清了，接着说的原话没人接。
-h = asyncio.run(seq([("打开洗干", "北卧音箱"),
+h = asyncio.run(seq([("启动洗干", "北卧音箱"),
                      ("小爱同学", "北卧音箱"),
-                     ("打开洗干", "北卧音箱")]))
+                     ("启动洗干", "北卧音箱")]))
 check("喊唤醒词没把待确认作废", bool(acts(h)), acts(h))
 check("再说一遍原话就执行", len(acts(h)) >= 1, acts(h))
 
 # 支持连续对话的音箱：直接答「好的」也认（小爱偶尔会把它记下来）
-h = asyncio.run(seq([("打开洗干", "客厅音箱"), ("好的", "客厅音箱")]))
+h = asyncio.run(seq([("启动洗干", "客厅音箱"), ("好的", "客厅音箱")]))
 check("「好的」也能确认", bool(acts(h)), acts(h))
 
 # 另一台也听到了同一句 —— 那是回声，不能当成第二次确认
-h = asyncio.run(seq([("打开洗干", "客厅音箱"), ("打开洗干", "北卧音箱")]))
+h = asyncio.run(seq([("启动洗干", "客厅音箱"), ("启动洗干", "北卧音箱")]))
 check("另一台的同句不算确认", not acts(h), acts(h))
 check("另一台的同句也不清 pending", bool(pend_of(h)), pend_of(h))
 
 # 换了措辞、还是同一台设备同一个动作 → 算同意
-h = asyncio.run(seq([("打开富士洗衣机", "客厅音箱"), ("打开复式洗衣机", "客厅音箱")]))
+h = asyncio.run(seq([("启动富士洗衣机", "客厅音箱"), ("启动复式洗衣机", "客厅音箱")]))
 check("换措辞重复同一动作也能确认", bool(acts(h)), (acts(h), pend_of(h)))
 
 # 换了别的设备 → 之前那条作废，之后一句「好的」不能把洗衣机启动起来
-h = asyncio.run(seq([("打开洗干", "客厅音箱"),
+h = asyncio.run(seq([("启动洗干", "客厅音箱"),
                      ("打开北卧空调", "客厅音箱"),
                      ("好的", "客厅音箱")]))
 check("换指令后 pending 作废", not pend_of(h), pend_of(h))
@@ -477,14 +477,14 @@ h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("洗干", "客�
 acts2 = [c for c in h.services.calls if c[0] == "switch.turn_on"]
 check("两台听到同一句答复 → 只执行一次", len(acts2) == 1, h.services.calls)
 
-# 挑的是要二次确认的设备 → 仍然先问，不直接开
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("洗干", "客厅音箱")]))
+# 挑的是要二次确认的设备、且说的是「启动」→ 仍然先问，不直接开
+h = asyncio.run(seq([("启动树干洗衣机", "客厅音箱"), ("洗干", "客厅音箱")]))
 check("挑中的设备要二次确认 → 先问不执行",
       not any(c[0].startswith("switch.") for c in h.services.calls), h.services.calls)
 check("挑中的设备要二次确认 → 问的是启动",
       any("确定要启动" in (m or "") for m in said(h)), said(h))
-check("待确认已换成那台设备",
-      (h.data["echorosetta"]["e1"].get("pending") or {}).get("entity_id") == WASH_DRY,
+check("待确认已换成那台设备（启停键）",
+      (h.data["echorosetta"]["e1"].get("pending") or {}).get("entity_id") == WASH_DRY_STOP,
       h.data.get("echorosetta"))
 
 # 挑到一半改说别的指令 → 正常执行，待挑选作废
@@ -494,6 +494,71 @@ check("换指令 → 待挑选作废",
       not h.data["echorosetta"]["e1"].get("pending_choice"), h.data.get("echorosetta"))
 check("换指令 → 空调照常开",
       any(c[0] == "climate.turn_on" for c in h.services.calls), h.services.calls)
+
+print("\n== 打开 ≠ 启动：说干嘛就干嘛 ==")
+
+
+def acts_e(h):
+    return [c[1].get("entity_id") for c in h.services.calls if c[0].startswith("switch.")]
+
+
+check("「打开洗衣机」是打开，不是启动",
+      control.extract_verb("打开洗衣机", "switch")[0] == control.VERB_ON,
+      control.extract_verb("打开洗衣机", "switch"))
+check("「启动洗衣机」才是启动",
+      control.extract_verb("启动洗衣机", "switch")[0] == control.VERB_START)
+check("「开始洗」也是启动",
+      control.extract_verb("开始洗衣服", "switch")[0] == control.VERB_START)
+check("「关闭洗衣机」仍是关",
+      control.extract_verb("关闭洗衣机", "switch")[0] == control.VERB_OFF)
+check("问句跟着原话走（打开）",
+      control.ask_text(control.VERB_ON, "洗衣机").startswith("确定要打开洗衣机吗"))
+check("问句跟着原话走（启动）",
+      control.ask_text(control.VERB_START, "洗衣机").startswith("确定要启动洗衣机吗"))
+check("补句跟着动作走（打开）",
+      control.confirm_text("switch", control.VERB_ON, None, states[WASH_DRY]) == "好的，开了")
+check("补句跟着动作走（启动）",
+      control.confirm_text("switch", control.VERB_START, None, states[WASH_DRY]) == "好的，启动了")
+check("plan 认「启动」（开关）",
+      control.plan("switch", control.VERB_START, None, states[WASH_DRY_STOP])
+      == ("switch.turn_on", {}))
+check("plan 认「启动」（灯也能开）",
+      control.plan("light", control.VERB_START, None, State("light.x", "灯"))[0]
+      == "light.turn_on")
+
+# 说「打开洗衣机」：不问，只开电源，别顺手去按启停
+h = asyncio.run(run("打开洗干", "客厅音箱", [SPK], {"confirm_entities": [WASH_DRY]}))
+check("打开洗衣机 → 不问", not pend_of(h), h.data.get("echorosetta"))
+check("打开洗衣机 → 只开电源",
+      acts_e(h) == [WASH_DRY], acts_e(h))
+check("打开洗衣机 → 补的是「开了」", "好的，开了" in said(h), said(h))
+
+# 说「启动洗衣机」：问，确认后先开电源、再按启停
+h = asyncio.run(seq([("启动洗干", "客厅音箱")]))
+check("启动洗衣机 → 先问，不动手", bool(pend_of(h)) and not acts(h), (pend_of(h), acts(h)))
+check("启动的待确认落在启停键上",
+      (pend_of(h) or {}).get("entity_id") == WASH_DRY_STOP, pend_of(h))
+check("问句是「确定要启动…」",
+      any("确定要启动洗干一体机吗" in (m or "") for m in said(h)), said(h))
+
+h = asyncio.run(seq([("启动洗干", "客厅音箱"), ("启动洗干", "客厅音箱")]))
+check("确认后先开电源、再按启停", acts_e(h) == [WASH_DRY, WASH_DRY_STOP], acts_e(h))
+
+# 说「关闭洗衣机」：也确认；只关，不顺手开别的
+h = asyncio.run(seq([("关闭洗干", "客厅音箱")]))
+check("关闭也要确认", bool(pend_of(h)) and not acts(h), (pend_of(h), acts(h)))
+check("关闭的问句是「确定要关闭…」",
+      any("确定要关闭" in (m or "") for m in said(h)), said(h))
+h = asyncio.run(seq([("关闭洗干", "客厅音箱"), ("关闭洗干", "客厅音箱")]))
+check("确认后只发关闭", acts(h) == ["switch.turn_off"], acts(h))
+
+# 清单里只填「启停」，说启动照样要确认（按设备比，不按单个实体比）
+h = asyncio.run(seq([("启动洗干", "客厅音箱")], {"confirm_entities": [WASH_DRY_STOP]}))
+check("清单只填启停 → 启动仍要确认", bool(pend_of(h)) and not acts(h), pend_of(h))
+
+# 不在清单里：说启动就直接启动（先电源、后启停）
+h = asyncio.run(seq([("启动洗干", "客厅音箱")], {"confirm_entities": []}))
+check("不确认的设备 → 启动直接执行", acts_e(h) == [WASH_DRY, WASH_DRY_STOP], acts_e(h))
 
 print("\n== 配置保存：提交即落库 ==")
 

@@ -23,6 +23,9 @@ MI_HARD_PLATFORMS = ("xiaomi_home", "xiaomi_miio", "miio", "xiaomi_miot")
 MI_PLATFORMS = MI_HARD_PLATFORMS + ("switch_as_x",)
 
 VERB_ON = "on"
+# 「打开」和「启动」不是一回事：洗衣机「打开」= 通电，「启动」才开始洗。
+# 以前两者都算 VERB_ON，用户说「打开洗衣机」也会被当成启动，确认完就按下启停键。
+VERB_START = "start"
 VERB_OFF = "off"
 VERB_TEMP = "temp"
 VERB_UP = "up"
@@ -187,7 +190,9 @@ def _climate_verb(t):
         return VERB_DOWN, None
     if any(w in t for w in ("关闭", "关掉", "关上", "停止", "停掉")) or "关" in t:
         return VERB_OFF, None
-    if any(w in t for w in ("打开", "开启", "启动", "开始", "开一下")) or "开" in t:
+    if any(w in t for w in ("启动", "开始")):
+        return VERB_START, None
+    if any(w in t for w in ("打开", "开启", "开一下")) or "开" in t:
         return VERB_ON, None
     return None, None
 
@@ -201,7 +206,9 @@ def _generic_verb(t):
         return VERB_DOCK, None
     if any(w in t for w in ("关闭", "关掉", "关上", "停止", "停掉")) or "关" in t:
         return VERB_OFF, None
-    if any(w in t for w in ("打开", "开启", "启动", "开始", "开一下")) or "开" in t:
+    if any(w in t for w in ("启动", "开始")):
+        return VERB_START, None
+    if any(w in t for w in ("打开", "开启", "开一下")) or "开" in t:
         return VERB_ON, None
     return None, None
 
@@ -231,11 +238,12 @@ _NAME_PUNCT = re.compile(r"[\s\-_·:：()（）\[\]【】/，,。.、！!？?~�
 
 # 口令里的动作词：比较「叫的是哪台设备」时先剥掉，「打开」不参与相似度
 _ACTION_NOISE = ("请帮我", "帮我", "麻烦", "小爱同学", "小爱", "给我", "一下", "把", "请",
-                 "打开", "开启", "启动", "关掉", "关闭", "关上", "停止", "暂停", "继续",
+                 "打开", "开启", "启动", "开始", "关掉", "关闭", "关上", "停止", "暂停", "继续",
                  "调到", "调成", "设置", "设为", "设成")
 
 # 念名字时不必带上的尾巴：「复式洗衣机电源」念作「复式洗衣机」
-_SPEAK_TAIL = ("电源", "开关", "插座", "插头")
+# 「启停」同理：问「确定要启动复式洗衣机启停吗」太别扭
+_SPEAK_TAIL = ("电源", "开关", "插座", "插头", "启停")
 
 SOFT_MIN = 0.6        # 字形/拼音相似度低于这个不认
 SOFT_MARGIN = 0.05    # 用「相似」结果时，必须比第二名高出这么多
@@ -402,11 +410,15 @@ def display_name(hass, eid):
 
 
 def _role_rank(hass, eid, q):
-    """同一台设备上并列时选哪个：说「启停」就选启停，默认选电源。"""
-    name = _flat(display_name(hass, eid))
+    """同一台设备上并列时选哪个：说「启停」就选启停，默认选电源。
+
+    这里看**原始**实体名：display_name 会把「启停」当尾巴削掉，削完两台一模一样。
+    """
+    state = hass.states.get(eid)
+    name = _flat((state.attributes.get("friendly_name") if state else "") or eid)
     wants_start = any(w in q for w in ("启停", "启动", "开始", "运行"))
     if wants_start:
-        return 1 if name.endswith("启停") or "启停" in name else 0
+        return 1 if "启停" in name else 0
     return 0 if "启停" in name else 1
 
 
@@ -607,7 +619,7 @@ def plan(domain, verb, value, state):
     """按 domain 生成 (service, data)。返回 None 表示这个域不支持该动作。"""
     attrs = state.attributes if state else {}
     if domain in ("light", "switch", "fan", "input_boolean", "humidifier"):
-        if verb == VERB_ON:
+        if verb in (VERB_ON, VERB_START):
             return "%s.turn_on" % domain, {}
         if verb == VERB_OFF:
             return "%s.turn_off" % domain, {}
@@ -643,7 +655,7 @@ def plan(domain, verb, value, state):
             if verb == VERB_COLOR and value:
                 return "light.turn_on", {"color_name": value}
     if domain == "climate":
-        if verb == VERB_ON:
+        if verb in (VERB_ON, VERB_START):
             return "climate.turn_on", {}
         if verb == VERB_OFF:
             return "climate.turn_off", {}
@@ -662,26 +674,26 @@ def plan(domain, verb, value, state):
         if verb == VERB_MODE and value:
             return "climate.set_hvac_mode", {"hvac_mode": value}
     if domain == "vacuum":
-        if verb == VERB_ON:
+        if verb in (VERB_ON, VERB_START):
             return "vacuum.start", {}
         if verb in (VERB_OFF, VERB_DOCK):
             return "vacuum.return_to_base", {}
         if verb == VERB_PAUSE:
             return "vacuum.pause", {}
     if domain == "cover":
-        if verb == VERB_ON:
+        if verb in (VERB_ON, VERB_START):
             return "cover.open_cover", {}
         if verb == VERB_OFF:
             return "cover.close_cover", {}
         if verb == VERB_PAUSE:
             return "cover.stop_cover", {}
     if domain == "media_player":
-        if verb in (VERB_ON, VERB_PLAY):
+        if verb in (VERB_ON, VERB_PLAY, VERB_START):
             return "media_player.media_play", {}
         if verb in (VERB_OFF, VERB_PAUSE):
             return "media_player.media_pause", {}
     if domain == "water_heater":
-        if verb == VERB_ON:
+        if verb in (VERB_ON, VERB_START):
             return "water_heater.turn_on", {}
         if verb == VERB_OFF:
             return "water_heater.turn_off", {}
@@ -699,6 +711,8 @@ def confirm_text(domain, verb, value, state):
     """补一句给用户的反馈。"""
     if verb == VERB_ON:
         return "好的，开了"
+    if verb == VERB_START:
+        return "好的，启动了"
     if verb == VERB_OFF:
         return "好的，关了"
     if verb == VERB_TEMP and value:
@@ -731,3 +745,16 @@ def confirm_text(domain, verb, value, state):
         return {"cool": "好的，制冷", "heat": "好的，制热", "dry": "好的，除湿",
                 "fan_only": "好的，送风", "auto": "好的，自动"}.get(value, "好的")
     return "好的"
+
+
+_ASK_WORD = {VERB_ON: "打开", VERB_START: "启动", VERB_OFF: "关闭"}
+
+
+def ask_text(verb, name):
+    """二次确认问的那一句。
+
+    动词必须跟着原话走：说「打开洗衣机」就问「确定要打开洗衣机吗」，
+    说「启动洗衣机」才问「确定要启动」。以前一律问「启动」，用户答完还真给启动了。
+    """
+    word = _ASK_WORD.get(verb, "操作")
+    return "确定要%s%s吗？要%s，就再说一遍刚才那句" % (word, name, word)
