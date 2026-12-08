@@ -626,8 +626,63 @@ pre {
   word-break: break-word;
   color: #b9cddc;
 }
-pre.logs { max-height: 60vh; }
 #ab-notes { max-height: 260px; }
+
+/* ───────── 日志 ───────── */
+/* 一行一条：<pre> 没法给 warn/error 上色，而接管与否、成没成，恰恰得靠颜色分 */
+.log-list {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  background: rgba(0, 0, 0, .3);
+  border: 1px solid rgba(255, 255, 255, .06);
+  border-radius: 14px;
+  padding: 12px 16px;
+  margin-top: 14px;
+  overflow: auto;
+  max-height: 60vh;
+  color: #b9cddc;
+}
+.log-list .empty { color: var(--muted); margin: 0; }
+.log-line { display: flex; gap: 12px; padding: 1px 0; }
+.log-line .lt {
+  flex: none;
+  color: rgba(185, 205, 220, .48);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.log-line .lm { flex: 1; min-width: 0; word-break: break-word; }
+.log-line.warn .lm { color: var(--warn); }
+.log-line.error .lm { color: var(--bad); }
+
+.log-tools { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+
+/* 分段控件（新的在前 / 旧的在前） */
+.seg {
+  display: inline-flex;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, .06);
+  border: 1px solid var(--line);
+}
+.seg button {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1;
+  padding: 7px 12px;
+  border-radius: 99px;
+  cursor: pointer;
+  transition: color .16s, background .16s;
+}
+.seg button:hover { color: var(--ink); }
+.seg button.on { color: var(--ink); background: rgba(255, 255, 255, .13); }
+.seg button:focus-visible { outline: 2px solid rgba(56, 189, 248, .5); outline-offset: 1px; }
 
 /* ───────── 手机 ───────── */
 @media (max-width: 760px) {
@@ -702,4 +757,12 @@ pre.logs { max-height: 60vh; }
   .qr-wrap { gap: 18px; }
   #qr { width: 180px; height: 180px; }
   #qr img { width: 164px; height: 164px; }
+
+  /* 日志页头：分段控件 + 开关一行放不下，整行独占、两端对齐；
+     不这样处理的话 log-tools 的不换行最小宽度会把卡片撑出屏幕 */
+  .card-head.log-head { row-gap: 10px; }
+  .log-tools { width: 100%; justify-content: space-between; gap: 10px; }
+  .seg button { padding: 6px 10px; }
+  .log-list { padding: 10px 12px; font-size: 12px; }
+  .log-line { gap: 8px; }
 }

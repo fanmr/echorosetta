@@ -25,6 +25,7 @@ class Poller:
         self._stop = threading.Event()
         self._thread = None
         self._lock = threading.RLock()
+        self._log_lock = threading.Lock()   # 日志文件也要串行：HA 回执是另一个线程写的
         self.logs = collections.deque(maxlen=400)
         self.token = None
         self.token_at = 0
@@ -83,9 +84,10 @@ class Poller:
         try:
             d = self._log_dir()
             path = os.path.join(d, "app-%s.jsonl" % time.strftime("%Y-%m-%d"))
-            fresh = not os.path.exists(path)
-            with open(path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(line, ensure_ascii=False) + "\n")
+            with self._log_lock:            # 采集线程与 HTTP（HA 回执）都会写，别让两行搅在一起
+                fresh = not os.path.exists(path)
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(line, ensure_ascii=False) + "\n")
             if fresh:
                 self._prune_logs(d)
         except Exception:

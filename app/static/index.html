@@ -310,14 +310,20 @@
     </div>
 
     <div class="card">
-      <div class="card-head">
+      <div class="card-head log-head">
         <h2>最近 120 行</h2>
-        <label class="switch inline">
-          <span class="muted">自动刷新</span>
-          <input type="checkbox" id="log-auto" class="sw" checked><i></i>
-        </label>
+        <div class="log-tools">
+          <div class="seg" id="log-order" role="group" aria-label="日志顺序">
+            <button type="button" data-order="desc" class="on">新的在前</button>
+            <button type="button" data-order="asc">旧的在前</button>
+          </div>
+          <label class="switch inline">
+            <span class="muted">自动刷新</span>
+            <input type="checkbox" id="log-auto" class="sw" checked><i></i>
+          </label>
+        </div>
       </div>
-      <pre id="logs" class="logs">—</pre>
+      <div id="logs" class="log-list"><p class="empty">—</p></div>
     </div>
   </section>
 

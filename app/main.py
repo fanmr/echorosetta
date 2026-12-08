@@ -208,6 +208,79 @@ def api_status():
     }
 
 
+# 日志里念动作时用的人话（和状态页同一套）
+_HA_VERB = {"on": "打开", "start": "启动", "off": "关闭", "play": "播放",
+            "pause": "暂停", "resume": "继续", "charge": "回充"}
+
+# 没接管不全是「问题」：米家设备本来就交给小爱、闲聊本来就没有动作，这类回执
+# 每句都会来一条，全写进日志只会把有用的内容顶掉。只留值得看一眼的那几种。
+_HA_WHY = {
+    "unsupported": ("warn", "这个设备不支持该动作"),
+    "entity_missing": ("warn", "这台设备在 HA 里找不到了"),
+    "ambiguous": ("info", "有几台一样像，反问了一句"),
+    "choice_unclear": ("info", "反问之后没听清是哪台，这次没动"),
+    "duplicate": ("info", "这句刚被另一台音箱处理过，这台只停嘴"),
+    "duplicate_rid": ("info", "同一条记录重复上报，跳过"),
+}
+
+
+def _log_trace(body, prev=None):
+    """把 HA 的接管/控制结果写进日志。
+
+    日志原本只到「听到 → 小爱回了什么」，接管发生在 HA 那边，不写进来的话，
+    出问题时只能去状态页翻五步链路，翻不了日志。这里记三种有信息量的：
+    真动手了、正在等确认、以及值得看一眼的「没接管」原因（反问、实体丢了…）。
+
+    回执会 POST 两次（执行完一次、回查完再一次），所以拿上一个版本比：
+    只有出现新进展才写，重复投递不会写两遍。
+    """
+    if not isinstance(body, dict):
+        return
+    prev = prev if isinstance(prev, dict) else {}
+    query = str(body.get("query") or "").strip()
+    tag = "「%s…」" % query[:24] if len(query) > 24 else ("「%s」" % query if query else "")
+
+    act = body.get("action") if isinstance(body.get("action"), dict) else {}
+    p_act = prev.get("action") if isinstance(prev.get("action"), dict) else {}
+    name = act.get("name") or act.get("entity_id") or ""
+    verb = _HA_VERB.get(act.get("verb") or "", act.get("verb") or "")
+    svc = ("（%s）" % act["service"]) if act.get("service") else ""
+    what = ("%s %s" % (name, verb)).strip()
+
+    def _said():
+        h = body.get("hush") if isinstance(body.get("hush"), dict) else {}
+        if not h:
+            return ""
+        if not h.get("ok"):
+            return "，没配上音箱，只执行没吭声"
+        txt = str(h.get("text") or "").strip()
+        return ("，已说「%s」" % (txt[:24] + "…" if len(txt) > 24 else txt)) if txt else ""
+
+    if act and not p_act:
+        if act.get("ok") is False:
+            poller.log("HA · 没动成%s：%s%s — %s"
+                       % (tag, what, svc, body.get("error") or "调用失败"), "error")
+        else:
+            pwr = "，先开了电源" if act.get("power") else ""
+            poller.log("HA · 接管%s：%s%s%s%s" % (tag, what, svc, pwr, _said()))
+    elif body.get("kind") == "confirm" and prev.get("kind") != "confirm":
+        h = body.get("hush") if isinstance(body.get("hush"), dict) else {}
+        ask = str(h.get("text") or "").strip()
+        poller.log("HA · 接管%s：等你确认，问了%s"
+                   % (tag, "「%s」" % (ask[:30] + "…" if len(ask) > 30 else ask) if ask else "一句"))
+
+    why = _HA_WHY.get(str(body.get("why") or ""))
+    if why and not act and body.get("kind") != "confirm":
+        poller.log("HA · 没有接管%s：%s" % (tag, why[1]), why[0])
+
+    ver = body.get("verify") if isinstance(body.get("verify"), dict) else {}
+    p_ver = prev.get("verify") if isinstance(prev.get("verify"), dict) else {}
+    if ver and not p_ver and what:
+        ok = bool(ver.get("ok"))
+        poller.log("HA · %s → %s" % (what, "有反应" if ok else "没响应（回查时间里状态没变）"),
+                   "info" if ok else "warn")
+
+
 def api_version():
     return {
         "version": updater.current(),
@@ -387,8 +460,11 @@ class Handler(BaseHTTPRequestHandler):
                 # 只收内网来源，避免页面被暴露到公网后谁都能塞一条假回执。
                 if not self._from_lan():
                     return self._send(403, {"error": "只接受内网来源"})
+                rid = str(body.get("rid") or "")
+                prev = trace.get(rid)          # 先取旧的，才知道这条是不是新进展
                 if not trace.put(body):
                     return self._send(400, {"error": "缺少 rid"})
+                _log_trace(body, prev)
                 return self._send(200, {"ok": True})
             if p == "/api/auth/login":
                 code, out = auth_login(body.get("password") or "",

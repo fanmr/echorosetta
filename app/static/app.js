@@ -870,12 +870,64 @@ $('btn-rollback').onclick = async () => {
 };
 
 /* ---------- 日志 ---------- */
+// 默认「新的在前」：来这儿多半是刚出了事，最新那行在第一屏才找得到。
+// 选择记在本地，刷新页面、换设备不强求同步。
+let logDesc = (localStorage.getItem('er.logDesc') || '1') !== '0';
+let logSig = '';
+
+function paintOrder() {
+  document.querySelectorAll('#log-order button').forEach((b) => {
+    const on = (b.dataset.order === 'desc') === logDesc;
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on ? 'true' : 'false');
+  });
+}
+paintOrder();
+
+$('log-order').onclick = (e) => {
+  const b = e.target.closest('button[data-order]');
+  if (!b) return;
+  const want = b.dataset.order === 'desc';
+  if (want === logDesc) return;
+  logDesc = want;
+  localStorage.setItem('er.logDesc', logDesc ? '1' : '0');
+  paintOrder();
+  logSig = '';
+  loadLogs();
+};
+
 async function loadLogs() {
   if (!$('tab-logs').classList.contains('active') && !$('log-auto').checked) return;
   try {
     const r = await api('/api/logs?n=120');
-    const rows = (r.logs || []).map((l) => l.t + '  ' + l.msg);
-    $('logs').textContent = rows.join('\n') || '—';
+    let rows = r.logs || [];
+    if (logDesc) rows = rows.slice().reverse();   // 后端给的是旧→新
+    // 内容没变就别重建：自动刷新每 3 秒一次，重建会打断选中文字
+    const sig = logDesc + '|' + rows.map((l) => l.t + l.msg).join('\u0001');
+    if (sig === logSig) return;
+    logSig = sig;
+
+    const box = $('logs');
+    box.innerHTML = '';
+    if (!rows.length) {
+      box.innerHTML = '<p class="empty">还没有日志。</p>';
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    rows.forEach((l) => {
+      const line = document.createElement('div');
+      line.className = 'log-line' + (l.level === 'error' ? ' error'
+        : l.level === 'warn' ? ' warn' : '');
+      const t = document.createElement('span');
+      t.className = 'lt';
+      t.textContent = l.t || '';
+      const m = document.createElement('span');
+      m.className = 'lm';
+      m.textContent = l.msg || '';
+      line.append(t, m);
+      frag.appendChild(line);
+    });
+    box.appendChild(frag);
   } catch (e) { /* ignore */ }
 }
 $('log-auto').onchange = () => { if ($('log-auto').checked) loadLogs(); };
