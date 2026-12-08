@@ -673,6 +673,22 @@ check("回执：放歌标成 media", tr.get("why") == "media", tr)
 h, tr = asyncio.run(run_trace("把客厅音箱的声音调小", "客厅音箱"))
 check("回执：调音量也算 media", tr.get("why") == "media", tr)
 
+# 播放类的说法远不止「播放」两个字。用户实测「暂停播放」被归成「没听出设备」，
+# 因为词表里只有「停止播放 / 继续播放」，单独的「暂停 / 播放」压根没进表。
+for q in ("暂停播放", "暂停", "继续播放", "停止播放", "下一首", "上一首",
+          "下一集", "换首歌", "听广播", "音量小一点", "静音", "单曲循环",
+          "把音乐关了", "放歌", "播新闻", "唱首歌"):
+    h, tr = asyncio.run(run_trace(q, "客厅音箱"))
+    check("回执：%s 算 media" % q, tr.get("why") == "media", tr)
+
+# 但「暂停」也是家电动作：全屋认得出设备时按设备分类，别被播放词带走
+check("分类：暂停扫地机 → 按设备归 not_included（不是播放类）",
+      init._why_missed(hass, "暂停扫地机", {"entities": []}, None)[0] == "not_included",
+      init._why_missed(hass, "暂停扫地机", {"entities": []}, None))
+check("分类：暂停洗衣机 → 按设备归 not_included（不是播放类）",
+      init._why_missed(hass, "暂停洗衣机", {"entities": []}, None)[0] == "not_included",
+      init._why_missed(hass, "暂停洗衣机", {"entities": []}, None))
+
 h, tr = asyncio.run(run_trace("打开电视", "客厅音箱"))
 check("回执：设备在、但没进清单 → not_included", tr.get("why") == "not_included", tr)
 check("回执：带上那台设备的名字", tr.get("why_name") == "电视", tr)

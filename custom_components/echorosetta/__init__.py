@@ -695,10 +695,11 @@ def _why_missed(hass, query, opts, aliases):
     本来就不该管。
 
     返回 `(原因, 设备名)`；设备名只对「未纳入接管 / 米家」有意义。
-    """
-    if control.looks_media(query):
-        return "media", ""
 
+    判定顺序：先在全屋找设备，再看像不像放歌。反过来的话「暂停洗衣机」
+    会被「暂停」带成播放类——播放词里「暂停/播放/音量」都很短，很容易
+    蹭到家电口令上。只认一件事：**命中播放设备**才叫播放类。
+    """
     cands = set(opts.get(CONF_ENTITIES) or [])
     eid, rivals = None, []
     try:
@@ -709,11 +710,17 @@ def _why_missed(hass, query, opts, aliases):
     if not eid and rivals:
         eid = rivals[0][0]        # 有几台像也没关系：反正没接管，报个名字就够
 
+    media = control.looks_media(query)
     if eid:
         name = control.display_name(hass, eid)
+        # 命中的是音箱/电视这类播放设备 → 放歌归它，小爱自己会干
+        if media and eid.startswith("media_player."):
+            return "media", ""
         if control.is_mi_entity(hass, eid):
             return "mi_device", name
         return "not_included", name
+    if media:
+        return "media", ""
     if control.has_action(query):
         return "no_device", ""
     return "chat", ""

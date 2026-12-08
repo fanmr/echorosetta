@@ -229,7 +229,7 @@ function drawOne(box, rec) {
 // 是漏配了还是正常跳过，所以每种原因都带一个分类标签。
 const WHY = {
   chat: { tag: '闲聊', body: '没有要做的动作，不用插手' },
-  media: { tag: '播放类', body: '放歌、切歌、调音量，小爱自己来' },
+  media: { tag: '播放类', body: '放歌、暂停、切歌、调音量，小爱自己来' },
   mi_device: { tag: '米家设备', body: '小爱自己会执行，我们不动' },
   not_included: {
     tag: '未纳入接管', body: '「%s」没勾进接管清单',
