@@ -745,7 +745,63 @@ info_sim = h_sim.data.get(init.DOMAIN, {}).get("e1", {})
 check("没有来源地址时不缓存空地址", "trace_url" not in info_sim, info_sim)
 tr_sim["_urls"] = ["http://127.0.0.1:1/api/trace"]
 asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
-check("真有地址但都试不通时才记空，不再重试", info_sim.get("trace_url") == "", info_sim)
+check("真有地址但都试不通时才记空", info_sim.get("trace_url") == "", info_sim)
+check("试不通之后约好过一会儿再试", (info_sim.get("trace_retry_at") or 0) > 0, info_sim)
+
+# 采集器自报地址（webhook 里的 `_collector`）：HA 不用再猜端口
+class FakeReq:
+    def __init__(self, remote):
+        self.remote = remote
+
+
+seeds = init._trace_seeds(FakeReq("172.19.0.2"), {"_collector": {"port": 8080, "urls": []}})
+check("自报的端口优先用来源 IP 拼", seeds == ["http://172.19.0.2:8080/api/trace"], seeds)
+
+seeds = init._trace_seeds(FakeReq("172.19.0.2"), {"_collector": {
+    "port": 19991,
+    "urls": ["http://192.168.11.142:19991/", "ftp://x", "u:p@1.2.3.4:80",
+             "172.19.0.9:8080"]}})
+check("自报的地址依次排上，坏的丢掉",
+      seeds == ["http://172.19.0.2:19991/api/trace",
+                "http://192.168.11.142:19991/api/trace",
+                "http://172.19.0.9:8080/api/trace"], seeds)
+check("同一个地址不重复试", len(seeds) == len(set(seeds)), seeds)
+
+# 没有来源地址（比如反代 / 手动触发）时，自报的地址照样能用
+seeds = init._trace_seeds(None, {"_collector": {"urls": ["http://10.0.0.5:19991"]}})
+check("没有来源 IP 也能靠自报地址接上", seeds == ["http://10.0.0.5:19991/api/trace"], seeds)
+
+# 老采集器不带 `_collector`：退回原来的两个端口
+seeds = init._trace_seeds(FakeReq("192.168.11.142"), {"query": "开灯", "rid": "x"})
+check("老采集器仍按两个标准端口试", seeds == ["http://192.168.11.142:19991/api/trace",
+                                              "http://192.168.11.142:8080/api/trace"], seeds)
+seeds = init._trace_seeds(FakeReq("8.8.8.8"), {"query": "开灯"})
+check("公网来源不猜地址", seeds == [], seeds)
+check("没有来源也没有自报 → 不试", init._trace_seeds(None, {}) == [], init._trace_seeds(None, {}))
+
+# 新建链路时就该把自报地址带上，执行完才有地方回传
+tr_new = init._new_trace({"query": "开灯", "rid": "n-1",
+                          "_collector": {"port": 8080, "urls": []}}, FakeReq("172.19.0.2"), None)
+check("新建回执就带上自报地址", tr_new.get("_urls") == ["http://172.19.0.2:8080/api/trace"],
+      tr_new.get("_urls"))
+
+# 缓存失效（采集器换了 IP / 重装容器）时不该一直错下去：同一轮里试自报地址
+info_sim["trace_url"] = "http://127.0.0.1:1/api/trace"
+info_sim.pop("trace_retry_at", None)
+tr_sim["_urls"] = ["http://127.0.0.1:2/api/trace"]
+asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
+check("缓存地址坏了也不会卡死在它上面", info_sim.get("trace_url") in ("", "http://127.0.0.1:2/api/trace"),
+      info_sim)
+
+# 全部不通的那 5 分钟里不再重复试（否则每条指令白等两个超时）
+info_sim["trace_url"] = ""
+info_sim["trace_retry_at"] = 9999999999
+tr_sim["_urls"] = ["http://127.0.0.1:3/api/trace"]
+asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
+check("冷却期内不重复尝试", info_sim.get("trace_retry_at") == 9999999999, info_sim)
+info_sim["trace_retry_at"] = 0
+asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
+check("冷却期过会重新试", (info_sim.get("trace_retry_at") or 0) > 1e9, info_sim)
 
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:

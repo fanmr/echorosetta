@@ -7,7 +7,7 @@ import threading
 import time
 import urllib.request
 
-from . import xiaomi
+from . import net, xiaomi
 from .config import DATA_DIR
 
 REFRESH = 4 * 3600          # serviceToken 4 小时换一次
@@ -536,7 +536,11 @@ class Poller:
         url = wh.get("url")
         if not url:
             raise ValueError("webhook 地址为空")
-        data = json.dumps(item, ensure_ascii=False).encode("utf-8")
+        # 顺手把自己的地址带上（`_collector`），HA 那边回执就不用猜端口了。
+        # 只加在请求体里，落盘的 records 还是原样的记录。
+        body = dict(item)
+        body["_collector"] = net.collector_meta(url)
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         urllib.request.urlopen(req, timeout=float(wh.get("timeout") or 8)).read()

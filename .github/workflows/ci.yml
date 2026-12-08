@@ -40,6 +40,7 @@ jobs:
           python scripts/test_persist.py
           python scripts/test_auth.py
           python scripts/test_trace_log.py
+          python scripts/test_net.py
 
       - name: 回归测试（HA 集成，桩掉 homeassistant）
         run: |

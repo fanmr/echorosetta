@@ -10,3 +10,6 @@ services:
       - ./data:/data          # 配置、登录态、采集到的记录都在这里
     environment:
       - TZ=Asia/Shanghai
+      # 可选：采集器对外的地址。HA 那边回执靠它自报的地址（webhook 里的 _collector），
+      # 一般不用填；挂了反代 / 跨网段、HA 够不着时再打开这行改成你的实际地址。
+      # - PUBLIC_URL=http://192.168.1.10:19991

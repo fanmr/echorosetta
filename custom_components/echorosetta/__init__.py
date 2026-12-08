@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import re
 import time
+import urllib.parse
 
 import voluptuous as vol
 import aiohttp
@@ -44,10 +45,12 @@ CHOICE_TRIES = 1      # 没听清时最多再问一遍，问完还不清就不�
 WAKE_WORDS = ("小爱", "小爱同学", "小爱小爱", "小爱音箱", "小爱同学小爱同学")
 
 # 执行回执：把「有没有压嘴、动了哪台、成没成」告诉采集器，界面才能画出整条链路。
-# 采集器是自己找上门的（它 POST webhook 给 HA），所以来源 IP 就是它；端口猜不中
-# 就在设置里手填。猜的两个端口是项目文档里的标准值：宿主机映射的 19991、容器直连的 8080。
+# 采集器每次推 webhook 会自报地址（`_collector`），照它给的发就行；只有老版本采集器
+# 不带这个字段时才退回「来源 IP + 两个标准端口」（宿主机映射 19991、容器直连 8080）。
 TRACE_PORTS = (19991, 8080)
+TRACE_PATH = "/api/trace"
 TRACE_TIMEOUT = 2.0
+TRACE_RETRY = 300     # 所有地址都试不通时，这么多秒内不再试（下条指令不会又等超时）
 DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
 RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
 
@@ -661,29 +664,77 @@ def _new_trace(payload, request=None, entry=None):
         "why": "",         # 没接管时的原因
         "why_name": "",    # 没接管时提到的那台设备（「未纳入接管」要说名字）
         "kind": "",        # confirm = 问了在等答复，done = 执行了
-        "_urls": _trace_seeds(request),
+        "_urls": _trace_seeds(request, payload),
         "_entry": entry,
     }
 
 
-def _trace_seeds(request):
-    """猜采集器在哪：谁把这条推过来，就回哪儿去。
-
-    采集器和 HA 常常同一台机器、同一个 docker，来源 IP 可能是容器地址也可能是
-    网关地址；端口从请求里看不出来，所以两个标准端口都试。跨机部署时前一个
-    通常是通的（宿主机映射），同机同网络时后一个能直连容器。
-    """
+def _remote_ip(request):
     rem = str(getattr(request, "remote", "") or "")
     if not rem:
-        return []
+        return ""
     ip = rem.rsplit(":", 1)[0].strip("[]")
     try:
-        addr = ipaddress.ip_address(ip)
+        ipaddress.ip_address(ip)
     except ValueError:
-        return []
-    if not (addr.is_private or addr.is_loopback):
-        return []
-    return ["http://%s:%d/api/trace" % (ip, p) for p in TRACE_PORTS]
+        return ""
+    return ip
+
+
+def _clean_base(url):
+    """采集器自报的地址：只留「协议 + 主机 + 端口」，路径统一补。"""
+    u = str(url or "").strip()
+    if not u:
+        return ""
+    if "://" not in u:
+        u = "http://" + u
+    try:
+        p = urllib.parse.urlsplit(u)
+    except ValueError:
+        return ""
+    if p.scheme not in ("http", "https") or not p.hostname:
+        return ""
+    if p.username or p.password:          # 地址里不该带账号密码
+        return ""
+    netloc = p.hostname if not p.port else "%s:%d" % (p.hostname, p.port)
+    return "%s://%s" % (p.scheme, netloc)
+
+
+def _trace_seeds(request, payload=None):
+    """回执往哪儿发：采集器自己报上来的地址，不再靠猜。
+
+    采集器每次推 webhook 都会带一个 `_collector`：自己的监听端口，加上它算出来的
+    几个候选地址。来源 IP + 那个端口就是最准的一个（跨容器、宿主机端口映射都对得上），
+    所以排第一；其余按它给的顺序依次试 —— 这些是它报的，不是我们猜的。
+
+    老版本采集器不带这个字段，退回原来的做法：来源 IP + 两个标准端口。
+    """
+    meta = payload.get("_collector") if isinstance(payload, dict) else None
+    meta = meta if isinstance(meta, dict) else {}
+    rem = _remote_ip(request)
+
+    bases = []
+    try:
+        port = int(meta.get("port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if rem and 0 < port < 65536:
+        bases.append("http://%s:%d" % (rem, port))
+    for u in list(meta.get("urls") or [])[:4]:
+        c = _clean_base(u)
+        if c and c not in bases:
+            bases.append(c)
+
+    if not bases and rem:
+        try:
+            addr = ipaddress.ip_address(rem)
+        except ValueError:
+            return []
+        if not (addr.is_private or addr.is_loopback):
+            return []
+        bases = ["http://%s:%d" % (rem, p) for p in TRACE_PORTS]
+
+    return [b + TRACE_PATH for b in bases]
 
 
 def _why_missed(hass, query, opts, aliases):
@@ -749,12 +800,20 @@ async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
         if "://" not in base:
             base = "http://" + base
         base = base.rstrip("/")
-        urls = [base if base.endswith("/api/trace") else base + "/api/trace"]
-    elif "trace_url" in info:
-        # 试过了：命中的地址或空字符串。空的不再重试，免得每条指令都卡超时
-        urls = [info["trace_url"]] if info["trace_url"] else []
+        urls = [base if base.endswith(TRACE_PATH) else base + TRACE_PATH]
     else:
-        urls = list(tr.get("_urls") or [])
+        if info.get("trace_url") == "":
+            # 上一轮把候选地址都试遍了，一个都不通。先歇一会儿再来，
+            # 否则每条指令都要白等两个 2 秒超时；采集器起回来也能自动接上。
+            if time.time() < float(info.get("trace_retry_at") or 0):
+                return
+        cached = str(info.get("trace_url") or "")
+        urls = [cached] if cached else []
+        # 采集器自报的地址都带上。缓存的那个可能因为换了 IP / 重装了容器失效，
+        # 这一轮顺手把其他的试一遍，成功就换过去，不用等重启 HA。
+        for u in (tr.get("_urls") or []):
+            if u and u not in urls:
+                urls.append(u)
 
     session = async_get_clientsession(hass)
     for url in urls:
@@ -764,6 +823,7 @@ async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
                 if resp.status < 400:
                     if info.get("trace_url") != url:
                         info["trace_url"] = url
+                        info.pop("trace_retry_at", None)
                         # 和「已就绪」一样用 WARNING：HA 默认只把 warning 以上写进日志，
                         # INFO 在这里是看不见的，而用户需要知道回执到底通没通
                         _LOGGER.warning("执行回执已接上采集器：%s", url)
@@ -771,13 +831,15 @@ async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
                 _LOGGER.debug("回执被拒 %s -> HTTP %s", url, resp.status)
         except Exception as exc:      # noqa: BLE001 —— 采集器没开/没配置都算正常
             _LOGGER.debug("回执发送失败 %s: %s", url, exc)
-    if not base and "trace_url" not in info and urls:
-        # 只有「真的试过几个地址都不通」才记成空，免得每条指令都去等超时。
-        # urls 为空（simulate / 手动触发时没有来源地址）不记：这不是「试过不通」，
-        # 记了之后真 webhook 来了也不会再去试，回执就从此断掉。
+    if not base and urls:
+        # 候选地址都试过、都不通：记成空先歇一会儿（TRACE_RETRY 后再试），
+        # 别让每条指令都白等超时。urls 为空（simulate / 手动触发时没有来源地址）
+        # 不记 —— 这不是「试过不通」，记了之后真 webhook 来了也不会再去试。
         info["trace_url"] = ""
-        _LOGGER.warning("没找到采集器的回执地址（试过 %s）—— 采集器界面会少显示执行结果，"
-                        "可在集成设置里填「采集器地址」", urls)
+        info["trace_retry_at"] = time.time() + TRACE_RETRY
+        _LOGGER.warning("没找到采集器的回执地址（试过 %s）—— 采集器界面会少显示执行结果；"
+                        "如果它换了网络，%d 秒后会自动再试，也可以在集成设置里填「采集器地址」",
+                        urls, TRACE_RETRY)
 
 
 async def _run_with_trace(hass: HomeAssistant, entry: ConfigEntry, payload: dict, tr: dict) -> None:

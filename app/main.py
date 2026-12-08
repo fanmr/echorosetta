@@ -8,12 +8,12 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from . import __version__, auth, trace, updater, xiaomi
+from . import __version__, auth, net, trace, updater, xiaomi
 from .config import Config, DATA_DIR
 from .poller import Poller
 
 STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
-PORT = int(os.environ.get("PORT") or 8080)
+PORT = net.PORT
 
 MIME = {".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
