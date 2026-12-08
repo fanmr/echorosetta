@@ -264,6 +264,69 @@ def _core(text):
     return q.strip("吧啊呀呢嘛哦啦")
 
 
+# 能控的域：全屋再找一遍时只看这些，免得「今天天气」撞上 weather 之类的实体
+CONTROL_DOMAINS = ("light", "switch", "climate", "fan", "cover", "vacuum",
+                   "water_heater", "humidifier", "media_player", "input_boolean")
+
+# 放歌、切歌、音量这类：小爱本来就会，音箱/电视也大多不在接管清单里。
+# 单独归一类，别混进「没听出说的是哪台设备」——那句话对用户没有任何信息量。
+MEDIA_WORDS = ("播放", "放首", "放一首", "放个", "来首", "来一首", "听歌", "听音乐",
+               "下一首", "上一首", "切歌", "换一首", "单曲循环", "随机播放", "顺序播放",
+               "音量", "声音", "大点声", "小点声", "大声点", "小声点",
+               "静音", "停止播放", "继续播放", "快进", "快退", "循环播放")
+
+
+def looks_media(text):
+    """像是「放歌 / 调音量」这类娱乐指令。"""
+    q = _flat(text)
+    return any(w in q for w in MEDIA_WORDS)
+
+
+def controllable_entities(hass):
+    """全屋能控的实体 id（不含 sensor / binary_sensor 这类只读的）。"""
+    out = []
+    for domain in CONTROL_DOMAINS:
+        try:
+            out.extend(hass.states.async_entity_ids(domain))
+        except Exception:      # noqa: BLE001 —— 老版本/桩没有这个方法也不该炸
+            continue
+    return out
+
+
+def has_action(text):
+    """这句话里有没有「要干什么」（打开 / 调高 / 回充 / 播放…），不关心哪台设备。"""
+    for domain in CONTROL_DOMAINS:
+        try:
+            if extract_verb(text, domain)[0]:
+                return True
+        except Exception:      # noqa: BLE001
+            continue
+    return False
+
+
+def is_mi_entity(hass, eid):
+    """这台设备是不是米家的：同设备只要有一个米家平台实体就算。
+
+    米家开关常被 switch_as_x 包成 light，只看自己的 platform 会漏 ——
+    配置界面里已经为这件事踩过一次（见 config_flow._scan）。
+    """
+    try:
+        from homeassistant.helpers import entity_registry as er
+
+        entries = list(er.async_get(hass).entities.values())
+    except Exception:      # noqa: BLE001
+        return False
+    me = next((e for e in entries if getattr(e, "entity_id", "") == eid), None)
+    if me is None:
+        return False
+    if me.platform in MI_HARD_PLATFORMS:
+        return True
+    did = getattr(me, "device_id", None)
+    return bool(did) and any(
+        getattr(e, "device_id", None) == did and e.platform in MI_HARD_PLATFORMS
+        for e in entries)
+
+
 def _same_char(a, b):
     """同字，或同音（多音字任一读音相同）。"""
     if a == b:

@@ -88,7 +88,7 @@ mod("homeassistant.helpers.selector",
 
 
 class Entry:
-    def __init__(self, eid, name=None, area=None, device=None):
+    def __init__(self, eid, name=None, area=None, device=None, platform="demo"):
         self.entity_id = eid
         self.original_name = name
         self.name = None
@@ -96,7 +96,7 @@ class Entry:
         self.device_id = device
         self.domain = eid.split(".", 1)[0]
         self.disabled_by = None
-        self.platform = "demo"
+        self.platform = platform
         self.entity_category = None
 
 
@@ -121,7 +121,14 @@ class Reg:
 
 class Hass:
     def __init__(self, states, ents, areas=None, devs=None):
-        self.states = types.SimpleNamespace(get=lambda e: states.get(e))
+        self.states = types.SimpleNamespace(
+            get=lambda e: states.get(e),
+            # 全屋再匹配一次（判断「米家 / 未纳入接管」）要用到这两个
+            async_entity_ids=lambda domain=None: [
+                e for e in states if not domain or e.startswith(domain + ".")],
+            async_all=lambda domain=None: [
+                states[e] for e in states if not domain or e.startswith(domain + ".")],
+        )
         self.data = {}
         self.config = types.SimpleNamespace()
         self._er = Reg(ents)
@@ -164,6 +171,7 @@ DUPLEX = "switch.fu_shi_gun_tong_xi_yi_ji_xi_yi_ji_dian_yuan"     # 复式洗衣
 DUPLEX_STOP = "switch.fu_shi_gun_tong_xi_yi_ji_qi_ting"           # 复式洗衣机启停
 SPK = "media_player.xiaomi_cn_1177303034_l17a"
 SPK_NB = "media_player.xiaomi_cn_586301960_l05c"                   # 北卧音箱（L05C）
+TV = "media_player.dian_shi"                                       # 电视：没勾进接管清单
 NOTIFY = "notify.xiaomi_cn_1177303034_l17a_play_text_a_7_3"
 NOTIFY_NB = "notify.xiaomi_cn_586301960_l05c_play_text_a_5_3"
 
@@ -180,10 +188,11 @@ ents = [
     Entry(NOTIFY, "播放文本", "a-living", "d-spk"),
     Entry(SPK_NB, "音箱", "a-beiwo", "d-spk-nb"),
     Entry(NOTIFY_NB, "播放文本", "a-beiwo", "d-spk-nb"),
+    Entry(TV, "电视", "a-living", "d-tv"),
 ]
 devs = {"d-vac": "扫地机", "d-ac": "空调", "d-washdry": "洗干一体机",
         "d-duplex": "复式滚筒洗衣机", "d-spk": "客厅音箱",
-        "d-spk-nb": "北卧音箱"}
+        "d-spk-nb": "北卧音箱", "d-tv": "电视"}
 areas = {"a-beiwo": "北卧", "a-bath": "卫生间", "a-living": "客厅"}
 
 states = {
@@ -195,6 +204,7 @@ states = {
     DUPLEX_STOP: State(DUPLEX, "复式洗衣机启停"),
     SPK: State(SPK, "客厅音箱 音箱"),
     SPK_NB: State(SPK_NB, "北卧音箱 音箱"),
+    TV: State(TV, "电视"),
 }
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -652,10 +662,44 @@ check("回执：服务跟真的下发一致", act.get("service") == "climate.tur
 check("回执：说「打开」不冒充成启动", act.get("verb") == "on", tr)
 check("回执：标成「已执行」", tr.get("kind") == "done", tr)
 
-# 认不出设备：不该留个空白让人猜，要写清原因
+# 没接管的原因要分类，不能一律「没听出说的是哪台设备」
 h, tr = asyncio.run(run_trace("随便聊聊天气", "客厅音箱"))
-check("回执：认不出设备时写清原因", tr.get("why") == "no_device", tr)
+check("回执：闲聊标成 chat", tr.get("why") == "chat", tr)
 check("回执：没接管时不留动作", not tr.get("action"), tr)
+
+h, tr = asyncio.run(run_trace("播放一首歌", "客厅音箱"))
+check("回执：放歌标成 media", tr.get("why") == "media", tr)
+
+h, tr = asyncio.run(run_trace("把客厅音箱的声音调小", "客厅音箱"))
+check("回执：调音量也算 media", tr.get("why") == "media", tr)
+
+h, tr = asyncio.run(run_trace("打开电视", "客厅音箱"))
+check("回执：设备在、但没进清单 → not_included", tr.get("why") == "not_included", tr)
+check("回执：带上那台设备的名字", tr.get("why_name") == "电视", tr)
+
+h, tr = asyncio.run(run_trace("打开加湿器", "客厅音箱"))
+check("回执：有动作、家里没这台 → no_device", tr.get("why") == "no_device", tr)
+
+# 同一台电视，如果它是米家平台 → 归到「米家设备」而不是「未纳入接管」
+# 注意顺序：桩里的注册表是模块级的，建了新 Hass 就会把它换成新的 ——
+# 非米家这条必须先测，否则查到的还是下面那个米家注册表。
+check("分类：非米家在清单外 → not_included",
+      init._why_missed(hass, "打开电视", {"entities": CANDIDATES}, None) == ("not_included", "电视"),
+      init._why_missed(hass, "打开电视", {"entities": CANDIDATES}, None))
+
+ents_mi = [Entry(e.entity_id, e.original_name, e.area_id, e.device_id,
+                 "xiaomi_home" if e.entity_id == TV else e.platform) for e in ents]
+h_mi = Hass(states, ents_mi, areas, devs)
+h_mi.bus = Bus()
+h_mi.services = Services()
+h_mi.async_create_task = lambda coro: asyncio.ensure_future(coro)
+check("分类：米家电视 → mi_device（带名字）",
+      init._why_missed(h_mi, "打开电视", {"entities": CANDIDATES}, None) == ("mi_device", "电视"),
+      init._why_missed(h_mi, "打开电视", {"entities": CANDIDATES}, None))
+check("分类：没这台设备但有动作 → no_device",
+      init._why_missed(hass, "打开加湿器", {"entities": CANDIDATES}, None) == ("no_device", ""))
+check("分类：没动作也没设备 → chat",
+      init._why_missed(hass, "今天多少度", {"entities": CANDIDATES}, None) == ("chat", ""))
 
 # 米家设备交给小爱自己：这条最容易被误认成「没回传」
 h, tr = asyncio.run(run_trace("打开空调", "客厅音箱", {"mi_entities": [AC]}))
@@ -671,6 +715,21 @@ check("回执：待确认时没有动作", not tr.get("action"), tr)
 h, tr = asyncio.run(run_trace("打开北卧空调", "客厅音箱", delay=0.01))
 check("回执：回查结果也回填了", isinstance(tr.get("verify"), dict), tr)
 check("回执：状态没变判成没响应", (tr.get("verify") or {}).get("ok") is False, tr)
+
+# 回执地址缓存：simulate 没有来源地址，不能把「空」记进缓存 ——
+# 记了之后真 webhook 来了也不会再去试，回执从此断掉（这条踩过一次）
+h_sim = Hass(states, ents, areas, devs)
+h_sim.bus = Bus()
+h_sim.services = Services()
+h_sim.async_create_task = lambda coro: asyncio.ensure_future(coro)
+entry_sim = Entry2({"entities": CANDIDATES})
+tr_sim = init._new_trace({"query": "随便聊聊", "rid": "s-1"}, None, entry_sim)
+asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
+info_sim = h_sim.data.get(init.DOMAIN, {}).get("e1", {})
+check("没有来源地址时不缓存空地址", "trace_url" not in info_sim, info_sim)
+tr_sim["_urls"] = ["http://127.0.0.1:1/api/trace"]
+asyncio.run(init._trace_post(h_sim, entry_sim, tr_sim))
+check("真有地址但都试不通时才记空，不再重试", info_sim.get("trace_url") == "", info_sim)
 
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:

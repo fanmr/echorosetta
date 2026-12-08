@@ -439,8 +439,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
             hass.bus.async_fire("echorosetta_skipped", {
                 "query": query, "reason": "choice_unclear", "speaker": speaker})
             return
-        _why(info, "no_device")
-        hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": "no_device"})
+        reason, name = _why_missed(hass, query, opts, aliases)
+        _why(info, reason, name)
+        hass.bus.async_fire("echorosetta_skipped", {"query": query, "reason": reason})
         return
 
     domain = entity_id.split(".", 1)[0]
@@ -476,7 +477,7 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
     """认准了设备和动作之后：米家就放手、要确认就先问，否则打断 + 补句 + 执行 + 回查。"""
     # 米家设备不动：小爱自己会执行，再动就是重复执行
     if entity_id in (opts.get(CONF_MI_ENTITIES) or []):
-        _why(info, "mi_device")
+        _why(info, "mi_device", control.display_name(hass, entity_id))
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "entity_id": entity_id, "reason": "mi_device"})
         return
@@ -658,6 +659,7 @@ def _new_trace(payload, request=None, entry=None):
         "action": None,    # 动了哪个实体、什么动作
         "verify": None,    # 回查结果
         "why": "",         # 没接管时的原因
+        "why_name": "",    # 没接管时提到的那台设备（「未纳入接管」要说名字）
         "kind": "",        # confirm = 问了在等答复，done = 执行了
         "_urls": _trace_seeds(request),
         "_entry": entry,
@@ -684,11 +686,46 @@ def _trace_seeds(request):
     return ["http://%s:%d/api/trace" % (ip, p) for p in TRACE_PORTS]
 
 
-def _why(info, reason):
+def _why_missed(hass, query, opts, aliases):
+    """接管清单里没认出来时，再往全屋找一遍，给个说得清的分类。
+
+    以前这里只有一句「没听出说的是哪台设备」，可实际上绝大多数说法是：
+    「播放下一首」这种本来就该小爱干的、那台灯是米家的、设备在只是没勾进
+    接管清单。三种都不该显示成「没听出设备」—— 用户分不清是漏配了还是
+    本来就不该管。
+
+    返回 `(原因, 设备名)`；设备名只对「未纳入接管 / 米家」有意义。
+    """
+    if control.looks_media(query):
+        return "media", ""
+
+    cands = set(opts.get(CONF_ENTITIES) or [])
+    eid, rivals = None, []
+    try:
+        others = [e for e in control.controllable_entities(hass) if e not in cands]
+        eid, rivals = control.match_entity_ex(hass, query, others, aliases)
+    except Exception as exc:      # noqa: BLE001 —— 分类失败也要继续，不能拦住采集
+        _LOGGER.debug("全屋再匹配一次失败：%s", exc)
+    if not eid and rivals:
+        eid = rivals[0][0]        # 有几台像也没关系：反正没接管，报个名字就够
+
+    if eid:
+        name = control.display_name(hass, eid)
+        if control.is_mi_entity(hass, eid):
+            return "mi_device", name
+        return "not_included", name
+    if control.has_action(query):
+        return "no_device", ""
+    return "chat", ""
+
+
+def _why(info, reason, name=""):
     """记下「为什么没接管」，界面上就不用瞎猜。"""
     tr = info.get("_tr") if isinstance(info, dict) else None
     if tr is not None:
         tr["why"] = reason
+        if name:
+            tr["why_name"] = str(name)
 
 
 async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
@@ -727,10 +764,13 @@ async def _trace_post(hass: HomeAssistant, entry: ConfigEntry, tr) -> None:
                 _LOGGER.debug("回执被拒 %s -> HTTP %s", url, resp.status)
         except Exception as exc:      # noqa: BLE001 —— 采集器没开/没配置都算正常
             _LOGGER.debug("回执发送失败 %s: %s", url, exc)
-    if not base and "trace_url" not in info:
+    if not base and "trace_url" not in info and urls:
+        # 只有「真的试过几个地址都不通」才记成空，免得每条指令都去等超时。
+        # urls 为空（simulate / 手动触发时没有来源地址）不记：这不是「试过不通」，
+        # 记了之后真 webhook 来了也不会再去试，回执就从此断掉。
         info["trace_url"] = ""
         _LOGGER.warning("没找到采集器的回执地址（试过 %s）—— 采集器界面会少显示执行结果，"
-                        "可在集成设置里填「采集器地址」", urls or "无")
+                        "可在集成设置里填「采集器地址」", urls)
 
 
 async def _run_with_trace(hass: HomeAssistant, entry: ConfigEntry, payload: dict, tr: dict) -> None:

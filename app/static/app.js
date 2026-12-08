@@ -224,18 +224,30 @@ function drawOne(box, rec) {
 }
 
 // 第三步：有没有压掉小爱、有没有补话
+// 没接管也要说清是哪一类。以前全归成「没听出说的是哪台设备」，可实际上
+// 大部分是「本来就不该我们管」（放歌、米家设备、没勾进清单），用户分不清
+// 是漏配了还是正常跳过，所以每种原因都带一个分类标签。
 const WHY = {
-  mi_device: '米家设备，交给小爱自己执行',
-  no_device: '没听出说的是哪台设备',
-  no_verb: '认出了设备，但没听出要做什么',
-  no_entities: '还没配要接管的设备',
-  ambiguous: '有几台一样像，反问了一句',
-  choice_unclear: '反问之后没听清是哪台，这次没动',
-  duplicate: '这句刚被另一台音箱处理过，这台只停嘴',
-  duplicate_rid: '同一条记录重复上报，跳过',
-  disabled: '接管已关闭',
-  unsupported: '这个设备不支持该动作',
-  entity_missing: '这台设备在 HA 里找不到了',
+  chat: { tag: '闲聊', body: '没有要做的动作，不用插手' },
+  media: { tag: '播放类', body: '放歌、切歌、调音量，小爱自己来' },
+  mi_device: { tag: '米家设备', body: '小爱自己会执行，我们不动' },
+  not_included: {
+    tag: '未纳入接管', body: '「%s」没勾进接管清单',
+    note: '想让我们管它：设置 → 设备与音箱，把它勾上',
+  },
+  no_device: { tag: '没听出设备', body: '听懂了要做什么，但家里没找到这台设备' },
+  no_verb: { tag: '没听出动作', body: '认出了设备，但没听出要做什么' },
+  no_entities: {
+    tag: '还没配置', body: '设置里还没勾选要接管的设备',
+    note: '设置 → 设备与音箱，先勾几台',
+  },
+  ambiguous: { tag: '在反问', body: '有几台一样像，问了要哪一台' },
+  choice_unclear: { tag: '没听清', body: '反问之后没听出是哪台，这次没动', tone: 'warn' },
+  duplicate: { tag: '重复', body: '这句刚被另一台音箱处理过，这台只停嘴' },
+  duplicate_rid: { tag: '重复', body: '同一条记录重复上报，跳过' },
+  disabled: { tag: '已关闭', body: '接管开关是关的' },
+  unsupported: { tag: '不支持', body: '这台设备不支持这个动作', tone: 'warn' },
+  entity_missing: { tag: '找不到实体', body: '设备在 HA 里被删了或改名了', tone: 'warn' },
 };
 
 function renderTakeover(tr) {
@@ -251,9 +263,18 @@ function renderTakeover(tr) {
     });
   }
 
+  const row = WHY[tr.why];
+  if (!row) {
+    return flowStep({ mark: 'skip', label: '没有接管', body: '这句话没有触发动作' });
+  }
+  // 「未纳入接管」要说清是哪一台，不然用户不知道该去勾哪个
+  const body = row.body.indexOf('%s') >= 0
+    ? row.body.replace('%s', tr.why_name || '这台设备')
+    : row.body;
   return flowStep({
-    mark: 'skip', label: '没有接管',
-    body: WHY[tr.why] || '这句话没有触发动作',
+    mark: 'skip',
+    label: '没有接管', tag: row.tag, tagTone: row.tone,
+    body, note: row.note || '',
   });
 }
 
@@ -311,6 +332,12 @@ function flowStep(o) {
   const b = document.createElement('b');
   b.textContent = o.label;
   head.appendChild(b);
+  if (o.tag) {
+    const t = document.createElement('span');
+    t.className = 'step-tag' + (o.tagTone === 'warn' ? ' warn' : '');
+    t.textContent = o.tag;
+    head.appendChild(t);
+  }
   if (o.who) head.appendChild(muted(o.who, 'step-who'));
   if (o.when) head.appendChild(muted(o.when, 'step-when'));
 

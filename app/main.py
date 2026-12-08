@@ -217,6 +217,7 @@ _HA_VERB = {"on": "打开", "start": "启动", "off": "关闭", "play": "播放"
 _HA_WHY = {
     "unsupported": ("warn", "这个设备不支持该动作"),
     "entity_missing": ("warn", "这台设备在 HA 里找不到了"),
+    "not_included": ("info", "「%s」没勾进接管清单"),
     "ambiguous": ("info", "有几台一样像，反问了一句"),
     "choice_unclear": ("info", "反问之后没听清是哪台，这次没动"),
     "duplicate": ("info", "这句刚被另一台音箱处理过，这台只停嘴"),
@@ -271,7 +272,8 @@ def _log_trace(body, prev=None):
 
     why = _HA_WHY.get(str(body.get("why") or ""))
     if why and not act and body.get("kind") != "confirm":
-        poller.log("HA · 没有接管%s：%s" % (tag, why[1]), why[0])
+        text = why[1] % (body.get("why_name") or "这台设备") if "%s" in why[1] else why[1]
+        poller.log("HA · 没有接管%s：%s" % (tag, text), why[0])
 
     ver = body.get("verify") if isinstance(body.get("verify"), dict) else {}
     p_ver = prev.get("verify") if isinstance(prev.get("verify"), dict) else {}

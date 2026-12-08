@@ -67,6 +67,19 @@ EchoRosetta 把那些记录拉下来，翻译成 JSONL 或 Webhook，交到你�
 `http://192.168.1.10:19991`）就接通；同一台机器上跑 docker 时留空也能自动猜到。
 没接通不影响接管，只是页面上少显示后三步。
 
+没接管的时候，「为什么没接管」不是一句话糊过去，而是带分类的：
+
+| 分类 | 什么情况 |
+| --- | --- |
+| 闲聊 / 播放类 | 没有要控的设备；放歌、切歌、调音量本来就归小爱 |
+| 米家设备 | 命中的是米家设备，小爱自己会执行，我们不动 |
+| 未纳入接管 | 设备在 HA 里，只是没勾进接管清单 —— 会点名是哪台，并提示去哪儿勾 |
+| 没听出设备 / 没听出动作 | 有动作但家里没这台设备；认出了设备但没听出要做什么 |
+| 在反问 / 没听清 / 重复 | 有几台一样像正在问；反问后没听清；这句刚被另一台处理过 |
+
+「米家」是按设备判的：同一台设备上只要有一个米家平台的实体，整台都算米家
+（米家开关常被 `switch_as_x` 包成 light，只看单个实体的平台会漏）。
+
 ## 快速开始
 
 ```bash
@@ -388,7 +401,7 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 | 事件                     | 时机                                                           |
 | ---------------------- | ------------------------------------------------------------ |
 | `echorosetta_heard`    | 收到任意文本（带 `device`，多台时能看出是哪台听到的）                              |
-| `echorosetta_skipped`  | 没接管（`reason`: no_verb / no_device / mi_device / unsupported） |
+| `echorosetta_skipped`  | 没接管（`reason`: chat / media / not_included / mi_device / no_device / no_verb / ambiguous / duplicate / unsupported / entity_missing …） |
 | `echorosetta_action`   | 真的调用了服务                                                      |
 | `echorosetta_verified` | 执行后回查结果（`ok`: true/false）                                    |
 
