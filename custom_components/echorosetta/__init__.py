@@ -61,6 +61,12 @@ RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
 # （TrackFerry 也专门做了「程序意外退出，下次启动补上恢复」）。
 DUCK_STORE_KEY = DOMAIN + ".duck"
 DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
+# 要补话时也得压一会儿再还：拉云端记录天生慢 1~2 秒，等我们动手时小爱已经
+# 说了小半句，而 pause 在 L05C 这类老音箱上是空转（实测那台的 media_player
+# 状态永远停在 on，从没出现过 paused）。这时候音量 0 是唯一的遮挡，
+# 一压就还（几十毫秒）等于没压 —— 还原那一刻它接着往下说，用户还是听到半句。
+# 1 秒 ≈ 小爱一句设备指令剩下的尾巴；代价是「好的，关了」晚 1 秒出口。
+DUCK_MASK = 1.0
 _ducked = {}          # entity_id -> 原音量（内存镜像，落盘见 _duck_save）
 
 _LOGGER = logging.getLogger(__name__)
@@ -1076,8 +1082,9 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
 
         if ducked:
             if text:
-                # 恢复音量要赶在自己开口之前：晚一点小爱就漏出来了，
-                # 早一点我们这句又变成静音
+                # 先压住遮掉小爱剩下的半句，再还原开口。顺序不能反：
+                # 还原早了它接着响，还原晚了我们自己这句又变成静音。
+                await asyncio.sleep(DUCK_MASK)
                 await _unduck(hass, speaker)
             elif not _schedule_unduck(hass, speaker):
                 await _unduck(hass, speaker)

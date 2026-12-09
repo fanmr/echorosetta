@@ -12,6 +12,7 @@
 import asyncio
 import pathlib
 import sys
+import time
 import types
 
 # ---------- 桩：homeassistant ----------
@@ -230,10 +231,39 @@ async def t_restore():
 
 asyncio.run(t_restore())
 
+print("\n闪避：压够再还（遮罩窗口）")
+
+
+async def t_mask():
+    """有补话时也要压住一小会儿。
+
+    这条是被实测打回来才补的：一开始写完是「压 → 立刻还 → 补话」，
+    HA 历史里音量只在 0 上停了 60 毫秒，北卧那台照样把小半句漏出来。
+    """
+    check("默认遮罩窗口在 0.5~2 秒之间", 0.5 <= init.DUCK_MASK <= 2.0, init.DUCK_MASK)
+
+    keep = init.DUCK_MASK
+    init.DUCK_MASK = 0.05
+    h = new_hass(0.3)
+    t0 = time.time()
+    await init._hush_and_say(h, SPK_NB, NOTIFY, "好的，开了", {"_opts": {}})
+    dt = time.time() - t0
+    init.DUCK_MASK = keep
+
+    names = [c[0] for c in h.services.calls]
+    check("顺序没变：压 → 暂停 → 还 → 补话",
+          names == ["media_player.volume_set", "media_player.media_pause",
+                    "media_player.volume_set", "notify.send_message"], names)
+    check("压和还之间确实等了遮罩窗口", dt >= 0.045, round(dt, 3))
+
+
+asyncio.run(t_mask())
+
 print("\n整条：闪避 + 补话")
 
 
 async def t_say():
+    init.DUCK_MASK = 0        # 这条只验顺序和回执，不用真等
     h = new_hass(0.3)
     tr = {}
     info = {"_tr": tr, "_opts": {}, "_dev_name": "北卧音箱"}
