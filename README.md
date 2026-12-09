@@ -305,8 +305,9 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 | **温和** | 只暂停 | L17A 这类暂停真的生效的，少一条音量命令 |
 
 压 1 秒这一步别省：音量 0 是 L05C 这类音箱上唯一的遮挡，一压就还（实测只有
-60 毫秒）等于没压，还原那一刻它接着往下说，用户听到的还是半句。代价是
-「好的，关了」晚 1 秒出口。
+60 毫秒）等于没压，还原那一刻它接着往下说，用户听到的还是半句。这 1 秒只出现在
+「反问 / 二次确认」这种马上要出声的场合 —— 执行动作的路径压得更久，压到回查
+出结果、要开口那一刻才还（见下一节）。
 
 音量原值会落盘：进程崩了、HA 重启了，下次启动发现音量还压在 0 就自动还回去
 （只在「现在还是 0」时才动，不碰你自己调的音量）。纯停嘴（不补话）时压 2.5 秒再恢复。
@@ -315,7 +316,31 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 `闪避：先压音量再停` 还是 `闪避：这台没有音量控制，退回只暂停`。后者说明这台
 `media_player` 没有 `volume_level` 属性，只能退回温和档。
 
-#### 多台音箱：只在「听到这句话的那台」出声
+#### 说「好的，开了」的时机
+
+动作发出去、回查确认了，才开口。以前是先说「好的，开了」再去查，查出来没成
+又补一句「没响应」—— 自己打自己脸。
+
+```
+听到 → 打断小爱（压住，先不出声） → 下发命令
+     → 每 0.4 秒回查一次，一确认就还音量、开口
+        · 成了 → 「好的，开了」
+        · 没成 → 「北卧灯带没动」
+        · 这台判不了 → 按「已下发」说「好的，开了」
+```
+
+判据是**「应该变成什么」**，不是「变没变」：空调本来就开着，说「打开空调」
+状态不会变，按「变了没有」判会冤枉设备。所以按动作看期望值 —— `turn_on` 看
+`on`、`turn_off` 看 `off`、设温度看 `temperature`、调亮度看 `brightness`。
+
+判不了的不判失败：button / scene / script 没有持续状态，`media_player` 的状态
+在 L05C 上是永远 `on` 的。这些按「已下发」算，状态页第五步写「已下发，这台看不出结果」。
+
+代价是设备慢就显迟钝：云设备要 2~3 秒才上报，那 2~3 秒里是静音的（音量压着，
+小爱那句也一起盖掉了）。设置里的「最多等几秒」就是这个上限，一确认就立刻开口，
+不会死等满。填 0 = 不回查、立刻说「好的」。
+
+
 
 采集器记录里带 `device.name`（如「北卧音箱」），集成拿它和每个 `media_player` 的
 实体名/设备名比，只在那台上停嘴、补句。
@@ -436,7 +461,7 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 | `echorosetta_heard`    | 收到任意文本（带 `device`，多台时能看出是哪台听到的）                              |
 | `echorosetta_skipped`  | 没接管（`reason`: chat / media / not_included / mi_device / no_device / no_verb / ambiguous / duplicate / unsupported / entity_missing …） |
 | `echorosetta_action`   | 真的调用了服务                                                      |
-| `echorosetta_verified` | 执行后回查结果（`ok`: true/false）                                    |
+| `echorosetta_verified` | 回查结果（`ok`: true / false / null，`why`: timeout 或 no_state，`ms`: 用了多久） |
 
 绕过音箱直接喂一句话：
 

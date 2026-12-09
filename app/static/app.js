@@ -256,7 +256,10 @@ function renderTakeover(tr) {
 
   if (tr.action || tr.kind === 'confirm') {
     // 真插了手：重点说「压没压住、说了什么」
-    const said = h.text || '打断了小爱，没有补话';
+    // 执行路径是先做后说，回查没回来之前 text 还是空的 —— 别写成「没有补话」
+    const pending = !h.text && tr.action && !tr.verify && tr.kind !== 'confirm';
+    const said = h.text || (pending ? '先打断小爱，等回查完再开口'
+                                    : '打断了小爱，没有补话');
     const mode = h.mode === 'duck'
       ? (h.duck ? '闪避：先压音量再停' : '闪避：这台没有音量控制，退回只暂停')
       : (h.mode === 'pause' ? '温和：只暂停' : '');
@@ -307,15 +310,25 @@ function renderResult(tr) {
   if (!v) {
     return flowStep({
       mark: 'skip', label: '结果', body: '已下发，没有回查',
-      note: '没开「执行后回查」就看不到设备到底动没动',
+      note: '回查秒数填了 0 就看不到设备到底动没动',
     });
   }
-  if (v.ok) {
-    return flowStep({ mark: 'ok', label: '结果', body: '设备有反应了' });
+  const ms = v.ms ? (v.ms / 1000).toFixed(1) + ' 秒' : '';
+  if (v.ok === true) {
+    return flowStep({ mark: 'ok', label: '结果', body: '设备有反应了',
+                      note: ms ? ms + '确认，说完才开口' : '' });
+  }
+  if (v.ok === null) {
+    // 判不了的设备（button / L05C 那种状态永远 on 的 media_player）：
+    // 别写成失败，用户会以为没执行
+    return flowStep({
+      mark: 'skip', label: '结果', body: '已下发，这台看不出结果',
+      note: '它没有能回查的状态，只能按「发出去了」算',
+    });
   }
   return flowStep({
-    mark: 'bad', label: '结果', body: '设备没响应',
-    note: '状态在回查时间里没变化，可能离线或卡住了',
+    mark: 'bad', label: '结果', body: '设备没动',
+    note: (ms ? '等了 ' + ms + '，' : '') + '状态没变成期望的样子，可能离线或卡住了',
     noteBad: true,
   });
 }

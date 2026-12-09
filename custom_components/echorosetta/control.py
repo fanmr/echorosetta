@@ -789,6 +789,110 @@ def plan(domain, verb, value, state):
     return None
 
 
+def expect(domain, service, extra, state):
+    """回查时「应该变成什么」—— 按实际下发的那条服务推，返回一组检查项。
+
+    返回 None 表示这台设备判不了，别拿它判失败：
+      · button / scene / script 这类根本没有持续状态；
+      · L05C 那种 media_player 的状态永远停在 `on`（pause 空转），
+        按状态判会把每次正常播放都记成「没响应」。
+    检查项是 dict：attr（None 表示看 state 本身）、op（eq/ne/in/near/changed）、value/tol。
+    """
+    extra = extra or {}
+
+    def _state(op, value):
+        return {"attr": None, "op": op, "value": value}
+
+    checks = []
+    if domain in ("light", "switch", "fan", "input_boolean", "humidifier"):
+        if service.endswith(".turn_on"):
+            checks.append(_state("eq", "on"))
+            # 带参数的 turn_on 顺手把参数也验了：只验「变 on」会把
+            # 「灯亮了但亮度没调过去」当成成功
+            if "brightness_pct" in extra:
+                checks.append({"attr": "brightness", "op": "near",
+                               "value": round(float(extra["brightness_pct"]) * 2.55),
+                               "tol": 14})
+            if "brightness_step_pct" in extra:
+                checks.append({"attr": "brightness", "op": "changed",
+                               "was": (state.attributes if state else {}).get("brightness")})
+            if "color_temp_kelvin" in extra:
+                checks.append({"attr": "color_temp_kelvin", "op": "near",
+                               "value": int(extra["color_temp_kelvin"]), "tol": 400})
+            if "color_name" in extra:
+                checks.append({"attr": "rgb_color", "op": "changed",
+                               "was": (state.attributes if state else {}).get("rgb_color")})
+        elif service.endswith(".turn_off"):
+            checks.append(_state("eq", "off"))
+        else:
+            return None
+    elif domain == "climate":
+        if service.endswith(".turn_on"):
+            # 开空调是回到上次的模式（cool/heat…），不一定是 on
+            checks.append(_state("ne", "off"))
+        elif service.endswith(".turn_off"):
+            checks.append(_state("eq", "off"))
+        elif "temperature" in extra:
+            checks.append({"attr": "temperature", "op": "near",
+                           "value": float(extra["temperature"]), "tol": 0.6})
+        elif "hvac_mode" in extra:
+            checks.append(_state("eq", extra["hvac_mode"]))   # climate 的 state 就是模式
+        else:
+            return None
+    elif domain == "water_heater":
+        if service.endswith(".turn_on"):
+            checks.append(_state("ne", "off"))
+        elif service.endswith(".turn_off"):
+            checks.append(_state("eq", "off"))
+        elif "temperature" in extra:
+            checks.append({"attr": "temperature", "op": "near",
+                           "value": float(extra["temperature"]), "tol": 0.6})
+        else:
+            return None
+    elif domain == "lock":
+        checks.append(_state("eq", "locked" if service.endswith(".lock") else "unlocked"))
+    elif domain == "cover":
+        if service.endswith(".open_cover"):
+            checks.append(_state("in", ("open", "opening")))
+        elif service.endswith(".close_cover"):
+            checks.append(_state("in", ("closed", "closing")))
+        else:
+            return None
+    else:
+        # media_player / vacuum / button / script / scene …：判不了就不判
+        return None
+    return checks or None
+
+
+def matches(state, checks):
+    """回查：现在的状态是不是已经对上了。"""
+    if state is None or not checks:
+        return False
+    attrs = state.attributes or {}
+    for c in checks:
+        cur = state.state if c["attr"] is None else attrs.get(c["attr"])
+        op = c["op"]
+        if op == "eq":
+            if cur != c["value"]:
+                return False
+        elif op == "ne":
+            if cur == c["value"]:
+                return False
+        elif op == "in":
+            if cur not in c["value"]:
+                return False
+        elif op == "near":
+            if not isinstance(cur, (int, float)):
+                return False
+            if abs(float(cur) - float(c["value"])) > c["tol"]:
+                return False
+        elif op == "changed":
+            # 取不到原值（第一次就没这个属性）就别拿它判失败
+            if c.get("was") is not None and cur == c["was"]:
+                return False
+    return True
+
+
 def confirm_text(domain, verb, value, state):
     """补一句给用户的反馈。"""
     if verb == VERB_ON:
@@ -827,6 +931,16 @@ def confirm_text(domain, verb, value, state):
         return {"cool": "好的，制冷", "heat": "好的，制热", "dry": "好的，除湿",
                 "fan_only": "好的，送风", "auto": "好的，自动"}.get(value, "好的")
     return "好的"
+
+
+def fail_text(name, kind="timeout"):
+    """失败时说的那句。
+
+    「没响应」和「没动」分开：前者是服务调用当场就报错了（设备离线、
+    集成内部异常），后者是命令发出去了、等到回查上限状态还是不对。
+    以前一律说「没响应」，用户分不清是没收到还是收到了没做。
+    """
+    return "%s没响应" % name if kind == "error" else "%s没动" % name
 
 
 _ASK_WORD = {VERB_ON: "打开", VERB_START: "启动", VERB_OFF: "关闭"}

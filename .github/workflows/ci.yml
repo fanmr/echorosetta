@@ -49,6 +49,7 @@ jobs:
           python -m pip install --quiet voluptuous
           python scripts/test_match.py
           python scripts/test_hush.py
+          python scripts/test_verify.py
 
       - name: YAML 校验
         run: |

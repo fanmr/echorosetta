@@ -67,6 +67,9 @@ DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
 # 一压就还（几十毫秒）等于没压 —— 还原那一刻它接着往下说，用户还是听到半句。
 # 1 秒 ≈ 小爱一句设备指令剩下的尾巴；代价是「好的，关了」晚 1 秒出口。
 DUCK_MASK = 1.0
+# 回查轮询间隔：本地设备通常 0.4~1 秒就上报，一命中立刻开口，
+# 别死等满「回查秒数」才说话。
+POLL_STEP = 0.4
 _ducked = {}          # entity_id -> 原音量（内存镜像，落盘见 _duck_save）
 
 _LOGGER = logging.getLogger(__name__)
@@ -585,12 +588,16 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     service, extra = planned
     name = control.display_name(hass, entity_id)
 
-    attrs = state.attributes
-    before = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
-              attrs.get("percentage"))
+    # 0 是「不查」，不能被 `or` 吃成默认值 —— 那样关掉回查的人反而要等 4 秒
+    raw = opts.get(CONF_VERIFY)
+    delay = float(DEFAULT_VERIFY if raw is None else raw)
 
-    await _hush_and_say(hass, speaker, notify,
-                        control.confirm_text(domain, verb, value, state), info)
+    # ① 先打断小爱，但**先不说话**：成没成要等回查。以前这里立刻说「好的，开了」，
+    #    四秒后回查没过又说「没响应」，等于先报了个假账。
+    #    压住的音量一直保持到要开口那一刻（见 _speak），中间正好把小爱那句
+    #    错话整句盖掉 —— 老音箱 pause 空转，这是唯一能盖住它的办法。
+    #    hold 是兜底：万一后面抛异常没人调 _speak，delay+2 秒后也会自己还回去。
+    await _hush(hass, speaker, info, hold=(delay + 2.0) if delay > 0 else None)
 
     # 「启动」启停键之前先把同一台设备的电源打开（洗衣机是电源 + 启停两个开关）。
     # 这是「启动」的前提，不是擅自加戏：只开电源机器不会转。
@@ -619,7 +626,7 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
         hass.bus.async_fire("echorosetta_action", {
             "query": query, "entity_id": entity_id, "service": service, "error": str(exc)})
         # 失败也得吭声，不然用户以为动了
-        await _hush_and_say(hass, speaker, notify, "%s没响应" % name, info)
+        await _speak(hass, speaker, notify, control.fail_text(name, "error"), info)
         return
 
     if tr is not None:
@@ -635,39 +642,71 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
         "power": pwr,
     })
 
-    delay = float(opts.get(CONF_VERIFY, DEFAULT_VERIFY) or DEFAULT_VERIFY)
+    ok_text = control.confirm_text(domain, verb, value, state)
     if delay > 0:
+        # 回查 + 补话放到后台：webhook 那头别被拖住（采集器超时是 8 秒，
+        # 而这里最多要等 delay 秒）。
         hass.async_create_task(
-            _verify(hass, entity_id, service, before, delay, speaker, notify, tr=tr))
-    # 没开回查：这条链路就到「已下发」为止，由 _run_with_trace 的 finally 发出去
+            _finish(hass, entity_id, service, extra, name, ok_text,
+                    speaker, notify, info, tr, delay))
+    else:
+        # 没开回查：这条链路就到「已下发」为止，直接说成功
+        await _speak(hass, speaker, notify, ok_text, info)
 
 
-async def _verify(hass: HomeAssistant, entity_id: str, service: str, before, delay: float,
-                  speaker=None, notify=None, tr: dict | None = None) -> None:
-    """执行后回查：状态或关键属性没变就发事件，并在那台音箱上说一句没响应。"""
-    await asyncio.sleep(delay)
+async def _wait_result(hass: HomeAssistant, entity_id: str, service: str, extra,
+                       delay: float):
+    """轮询回查，返回 (ok, why, ms)。ok=None 表示这台判不了（不冤枉设备）。
+
+    按「应该变成什么」判，不是「变没变」：空调本来就开着，说「打开空调」
+    状态不会变，按老逻辑会记成「没响应」。轮询是为了快 —— 本地设备 0.4~1 秒
+    就有结果，用户听到回应的延迟跟「立刻说好的」差不多，而不是死等满 delay。
+    """
     state = hass.states.get(entity_id)
-    if state is None:
-        return
-    attrs = state.attributes
-    after = (state.state, attrs.get("temperature"), attrs.get("hvac_mode"),
-             attrs.get("percentage"))
-    ok = after != before
-    # 结论先记下（后面补话要等 0.2 秒，回执不该跟着拖）
+    checks = control.expect(entity_id.split(".", 1)[0], service, extra, state)
+    if not checks:
+        return None, "no_state", 0
+    t0 = time.time()
+    while True:
+        st = hass.states.get(entity_id)
+        if st is not None and control.matches(st, checks):
+            return True, "", int((time.time() - t0) * 1000)
+        left = delay - (time.time() - t0)
+        if left <= 0:
+            return False, "timeout", int((time.time() - t0) * 1000)
+        await asyncio.sleep(min(POLL_STEP, left))
+
+
+async def _finish(hass: HomeAssistant, entity_id: str, service: str, extra, name: str,
+                  ok_text: str, speaker, notify, info, tr: dict | None,
+                  delay: float) -> None:
+    """回查完再开口：成了说「好的，开了」，没成说「XX没动」。"""
+    ok, why, ms = await _wait_result(hass, entity_id, service, extra, delay)
+    state = hass.states.get(entity_id)
+    attrs = state.attributes if state is not None else {}
+    # 结论先记下（后面补话还要等遮罩窗口，回执不该跟着拖）
     if tr is not None:
-        tr["verify"] = {"ok": ok}
+        tr["verify"] = {"ok": ok, "ms": ms, "why": why}
     hass.bus.async_fire("echorosetta_verified", {
-        "entity_id": entity_id, "service": service, "ok": ok,
-        "before": list(before), "after": list(after),
+        "entity_id": entity_id, "service": service, "ok": ok, "why": why,
+        "ms": ms, "state": state.state if state is not None else "",
+        "attrs": {k: attrs.get(k) for k in ("temperature", "hvac_mode",
+                                            "brightness", "percentage")},
     })
-    if not ok:
-        _LOGGER.warning("%s 执行 %s 后 %.1f 秒状态未变化，可能设备没响应",
-                        entity_id, service, delay)
-        await _hush_and_say(hass, speaker, notify,
-                            "%s没响应" % control.display_name(hass, entity_id), None)
+    if ok is False:
+        _LOGGER.warning("%s 执行 %s 后 %.1f 秒没变成期望状态（%s），可能设备没响应",
+                        entity_id, service, delay, why)
+
+    # 回查快的时候（本地设备 0.4 秒就上报）别急着还音量 —— 那会儿小爱可能
+    # 还在说它那句错话，一还原就漏出来。至少压够遮罩窗口再开口。
+    left = DUCK_MASK - ms / 1000.0
+    if left > 0:
+        await asyncio.sleep(left)
+    await _speak(hass, speaker, notify,
+                 ok_text if ok is not False else control.fail_text(name), info)
 
     # 回查结果到了再回传一次：采集器按 rid 覆盖，界面上「结果」那步就从
-    # 「已下发」变成「有反应 / 没响应」。
+    # 「已下发」变成「有反应 / 没动 / 判不了」。
     if tr is not None:
         entry = tr.get("_entry")
         if entry is not None:
@@ -1043,12 +1082,103 @@ def _hush_mode(hass, speaker, info=None):
     return norm_hush(opts.get(CONF_HUSH_DEFAULT))
 
 
+async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
+                hold: float | None = None):
+    """打断小爱：按这台音箱的档位压音量 / 暂停。返回 (mode, ducked)。
+
+    和 `_hush_and_say` 的区别是**不说话、也不立刻还音量** —— 走「先做后说」的
+    执行路径要用它：命令发出去、回查完，才轮到开口（见 `_speak`）。中间这段
+    正好把小爱那句错话整句盖住。
+
+    音量一定会还：hold 秒后兜底还原（默认 DUCK_HOLD）。调用方提前 `_speak`
+    就还掉了，定时器到点是空操作（`_unduck` 幂等）。
+    """
+    if not speaker or str(speaker).startswith("notify."):
+        _trace_hush(info, None, False, speaker)
+        return None, False
+    mode = _hush_mode(hass, speaker, info)
+
+    async def _pause():
+        try:
+            await hass.services.async_call(
+                "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
+        except Exception as exc:      # noqa: BLE001
+            _LOGGER.debug("暂停音箱失败: %s", exc)
+
+    # 两个云命令并发发出去：先压音量、再暂停，串行会白白多等一个往返
+    jobs = [_pause()]
+    if mode == HUSH_DUCK:
+        jobs.insert(0, _duck(hass, speaker))
+    results = await asyncio.gather(*jobs, return_exceptions=True)
+    ducked = mode == HUSH_DUCK and results[0] is True   # 异常对象也是真值，必须比 is True
+
+    if ducked:
+        delay = DUCK_HOLD if hold is None else float(hold)
+        if not _schedule_unduck(hass, speaker, delay):
+            await _unduck(hass, speaker)
+    _trace_hush(info, mode, ducked, speaker)
+    return mode, ducked
+
+
+async def _speak(hass: HomeAssistant, speaker, notify, text: str,
+                 info: dict | None = None) -> None:
+    """把音量还回去，再开口。text 为空就只还原。
+
+    顺序不能反：压着的时候这台音箱是哑的，先说话等于白说；
+    还早了小爱又接着往下说。所以「还音量」和「开口」紧挨着做。
+    """
+    if speaker and not str(speaker).startswith("notify."):
+        await _unduck(hass, speaker)      # 幂等：没压过就是空操作
+    if not (notify and text):
+        return
+    try:
+        await hass.services.async_call(
+            "notify", "send_message", {"entity_id": notify, "message": text}, blocking=True)
+        if info is not None:
+            info["say_speaker"] = speaker
+            info["say_until"] = time.time() + min(6.0, 0.4 + 0.22 * len(text))
+    except Exception as exc:
+        _LOGGER.debug("补句失败: %s", exc)
+    _trace_said(info, text)
+
+
+def _trace_hush(info, mode, ducked, speaker) -> None:
+    """回执第三步：压没压住、用的哪档。只记第一次，别被后面的「只停嘴」盖掉。"""
+    if info is None:
+        return
+    tr = info.get("_tr")
+    if tr is None or tr.get("hush"):
+        return
+    tr["hush"] = {"ok": bool(speaker), "text": "", "quiet": not speaker,
+                  "mode": mode or "", "duck": bool(ducked),
+                  "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
+
+
+def _trace_said(info, text) -> None:
+    """把「说了什么」补进回执：先做后说时，话是回查完才出口的。"""
+    if info is None or not text:
+        return
+    tr = info.get("_tr")
+    if tr is None:
+        return
+    h = tr.get("hush")
+    if h is None:
+        tr["hush"] = {"ok": True, "text": text, "quiet": False,
+                      "mode": "", "duck": False, "why": ""}
+        return
+    h["text"] = text
+    h["quiet"] = False
+
+
 async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
                         info: dict | None = None) -> None:
-    """打断音箱正在说的话，再补一句。失败不影响主流程。
+    """打断小爱，然后立刻补一句 —— 给「必须马上出声」的场合用。
 
-    speaker / notify 由 _pick_entity 按「哪台音箱听到的」选出来，
-    可能为空（多台但名字对不上）——那时就只执行、不吭声。
+    反问（要 A 还是 B）、二次确认（确定要启动吗）、没听清、只停嘴都走这里：
+    这些话本身就是这一轮的回应，没有「等结果」这回事。
+
+    执行路径**不要**用它 —— 那里要先下发、回查，再用 `_speak` 说结果，
+    免得先报「好的，开了」、四秒后又说「没响应」。
 
     压住小爱有两种做法（按音箱选，见 const.HUSH_*）：
       · 温和：只 media_pause。L17A 这类能正常暂停的够用；
@@ -1056,61 +1186,16 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
         拉云端记录天生比小爱慢 1~2 秒，等我们动手时它已经在说了，
         而 pause 在 L05C 这类老音箱上是空转（状态永远停在 on）。
         音量归零能把「打断生效前的那一小段」直接遮掉。
-
-    说话这段时间记在 info 里：小米云常把同一句记两条，第二条会在我们开口后
-    一两秒才到，不挡住它，那声「只停嘴」就会把我们刚说的一半掐掉。
     """
-    mode = None
-    ducked = False
-    if speaker and not str(speaker).startswith("notify."):
-        mode = _hush_mode(hass, speaker, info)
-
-        async def _pause():
-            try:
-                await hass.services.async_call(
-                    "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
-            except Exception as exc:      # noqa: BLE001
-                _LOGGER.debug("暂停音箱失败: %s", exc)
-
-        # 两个云命令并发发出去：先压音量、再暂停，串行会白白多等一个往返
-        jobs = [_pause()]
-        if mode == HUSH_DUCK:
-            jobs.insert(0, _duck(hass, speaker))
-        results = await asyncio.gather(*jobs, return_exceptions=True)
-        if mode == HUSH_DUCK:
-            ducked = results[0] is True      # 异常对象也是真值，这里必须比 is True
-
+    mode, ducked = await _hush(hass, speaker, info)
+    if text:
         if ducked:
-            if text:
-                # 先压住遮掉小爱剩下的半句，再还原开口。顺序不能反：
-                # 还原早了它接着响，还原晚了我们自己这句又变成静音。
-                await asyncio.sleep(DUCK_MASK)
-                await _unduck(hass, speaker)
-            elif not _schedule_unduck(hass, speaker):
-                await _unduck(hass, speaker)
-        elif text:
+            # 压够再还：一压就还（实测只有 60 毫秒）等于没压，还原那一刻
+            # 小爱接着往下说，用户听到的还是半句。
+            await asyncio.sleep(DUCK_MASK)
+        else:
             await asyncio.sleep(0.2)      # 纯暂停时留一点生效时间
-
-    if notify and text:
-        try:
-            await hass.services.async_call(
-                "notify", "send_message", {"entity_id": notify, "message": text}, blocking=True)
-            if info is not None:
-                info["say_speaker"] = speaker
-                info["say_until"] = time.time() + min(6.0, 0.4 + 0.22 * len(text))
-        except Exception as exc:
-            _LOGGER.debug("补句失败: %s", exc)
-
-    # 回执里记一笔「我们插过手了」：界面第三步要显示压没压住、说了什么。
-    # 只记第一次 —— 执行路径先说「好的，开了」，后面「只停嘴」不该把它盖掉。
-    if info is not None:
-        tr = info.get("_tr")
-        if tr is not None and not tr.get("hush"):
-            tr["hush"] = {"ok": bool(speaker), "text": text or "",
-                          "quiet": not (speaker and notify and text),
-                          "mode": mode or "",
-                          "duck": ducked,
-                          "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
+        await _speak(hass, speaker, notify, text, info)
 
 
 def _device_switches(hass, entity_id):
