@@ -20,7 +20,9 @@ LOG_KEEP_DAYS = 7           # 日志文件保留几天
 RETRY_LOG_GAP = 600         # 「网络抖了一下」这条最多 10 分钟记一次，别自己刷屏
 FAIL_LOUD = 3               # 连续失败几次才升级成 error
 QUIET_AFTER = 600           # 一台音箱这么久没听到话就算「安静」（10 分钟）
-SLOW_INTERVAL = 6.0         # 安静时多久拉一次：省请求、少风控，一听到话立刻回到正常
+SLOW_INTERVAL = 2.0         # 安静时多久拉一次：省点请求，一听到话立刻回到正常。
+                            # 别调大：安静很久后的第一句恰恰是最需要快的那一次，
+                            # 6 秒会把小爱那句完整放完（实测 19:30:04 的记录 6 秒后才读到）
 
 
 def _brief(exc):
@@ -507,7 +509,7 @@ class Poller:
                             broke = True
                             break
                         st = self._device_state(dev)
-                        # 每台按自己的「下次该拉」排期：安静的那台可以隔 6 秒，
+                        # 每台按自己的「下次该拉」排期：安静的那台可以隔 2 秒，
                         # 刚说过话的那台还是 1 秒，不必被别的音箱拖着走
                         if time.time() < float(st.get("next_due") or 0):
                             continue
@@ -549,7 +551,7 @@ class Poller:
                     self._fail_streak = min(self._fail_streak + 1, 4)
                     self._stop.wait(min(30, 5 * (2 ** (self._fail_streak - 1))))
                     continue
-                # 等到「最早该拉的那台」到点：全都安静时这一等就是 6 秒，
+                # 等到「最早该拉的那台」到点：全都安静时这一等就是 2 秒，
                 # 而不是空转一圈又一圈；到点了立刻再跑一轮
                 elapsed = time.time() - t0
                 dues = [float(self._device_state(d).get("next_due") or 0) for d in devs]

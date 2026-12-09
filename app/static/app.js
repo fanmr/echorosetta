@@ -121,7 +121,7 @@ async function refreshStatus() {
   const pace = [];
   if (p.interval) pace.push('每台 ' + p.interval + ' 秒');
   const quietN = devs.filter((d) => d.quiet).length;
-  if (quietN) pace.push(quietN + ' 台安静中 ' + (p.slow_interval || 6) + ' 秒');
+  if (quietN) pace.push(quietN + ' 台安静中 ' + (p.slow_interval || 2) + ' 秒');
   if (p.cycle) pace.push('实际一轮 ' + p.cycle + ' 秒');
   text('st-pace', pace.join(' · ') || '—');
   text('st-lastok', p.last_ok ? new Date(p.last_ok * 1000).toLocaleTimeString() : '—');

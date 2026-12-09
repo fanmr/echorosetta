@@ -175,7 +175,7 @@ def _device_rows():
                      "last_ok": r.get("last_ok", 0),
                      "last_error": r.get("last_error", ""),
                      "records": r.get("records", 0),
-                     # 这台现在多久拉一次：安静下来会变成 6 秒，界面上标出来，
+                     # 这台现在多久拉一次：安静下来会变成 2 秒，界面上标出来，
                      # 免得用户看到「设的 1 秒」以为没生效
                      "interval": r.get("interval", 0),
                      "quiet": bool(r.get("quiet"))})
