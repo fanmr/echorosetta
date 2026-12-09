@@ -41,6 +41,7 @@ jobs:
           python scripts/test_auth.py
           python scripts/test_trace_log.py
           python scripts/test_net.py
+          python scripts/test_retry.py
 
       - name: 回归测试（HA 集成，桩掉 homeassistant）
         run: |

@@ -17,6 +17,26 @@ GAP_MAX = 1.0               # 台间最大间隔：别为了一台音箱等太�
 RECENT_KEEP = 12            # 内存里留几条「最近听到」（界面显示 3 条，其余给回执追）
 RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱会重发几天前的老记录
 LOG_KEEP_DAYS = 7           # 日志文件保留几天
+RETRY_LOG_GAP = 600         # 「网络抖了一下」这条最多 10 分钟记一次，别自己刷屏
+FAIL_LOUD = 3               # 连续失败几次才升级成 error
+
+
+def _brief(exc):
+    """把 `<urlopen error [Errno 101] Network unreachable>` 压成一句人话。"""
+    msg = str(exc)
+    if msg.startswith("<urlopen error "):
+        msg = msg[len("<urlopen error "):]
+        msg = msg[:-1] if msg.endswith(">") else msg
+    return msg[:80]
+
+
+def _flaky(exc):
+    """小米的 code=999：同一台设备、同一个 token，重发一次就好。
+
+    实测 6~8% 的请求会撞上（北卧那台 L05C 更明显），和请求频率无关，
+    也不是登录态的问题 —— 这种只算抖动，重发即可，别记成「出错」。
+    """
+    return isinstance(exc, xiaomi.XiaomiError) and "code=999" in str(exc)
 
 
 class Poller:
@@ -57,7 +77,10 @@ class Poller:
         self._started = time.time()
         self._logged_in_warned = False
         self._bad_warned = set()
-        self._last_error_logged = None
+        self._retry_logged = 0.0     # 上次记「网络抖了一下」的时间
+        self._biz_error = False      # 本轮失败里有没有业务错误（决定要不要换 token）
+        self._round_device_failed = False
+        self._fail_streak = 0        # 连续多少轮一台都没成功
         self._push_err_at = 0
 
     # ---------------- 日志 ----------------
@@ -340,7 +363,8 @@ class Poller:
             row = {"miot_did": did,
                    "name": (dev or {}).get("name") or did,
                    "hardware": (dev or {}).get("hardware") or "",
-                   "ok": None, "last_ok": 0, "last_error": "", "records": 0}
+                   "ok": None, "last_ok": 0, "last_error": "", "records": 0,
+                   "fails": 0}
             self.state["devices"].append(row)
             return row
 
@@ -351,14 +375,38 @@ class Poller:
             self.state["devices"] = [r for r in self.state["devices"]
                                      if r.get("miot_did") in keep]
 
-    def _error(self, msg, dev=None):
-        """同一条错误连续出现时只记一次，别把日志刷满。"""
-        key = (self._tag(dev), msg)
+    def _error(self, msg, dev=None, fails=1):
+        """按「连续失败第几次」分级，别让一次网络抖动就刷红字。
+
+        以前是一失败就 error：容器没有 IPv6 路由、小米的 DNS 又同时给 AAAA，
+        网络一抖抛出来的就是 ENETUNREACH，一天十几条红字，看着像服务坏了。
+        现在第一次只 warn（下面本来就会重试），第 3 次才升级成 error，
+        之后每 30 次提醒一次；中间静默。
+        """
+        tag = self._tag(dev)
+        if fails <= 1:
+            self.log("%s出错：%s（下一轮自动重试）" % (tag, msg), "warn")
+        elif fails == FAIL_LOUD:
+            self.log("%s连续 %d 次出错：%s" % (tag, fails, msg), "error")
+        elif fails > FAIL_LOUD and fails % 30 == 0:
+            self.log("%s仍然出错（已连续 %d 次）：%s" % (tag, fails, msg), "error")
+
+    def _retry_note(self, exc, attempt, dev):
+        """重试成功了：记一条 info 说明抖过一下，但别每 1.5 秒记一次。"""
+        now = time.time()
         with self._lock:
-            dup = key == self._last_error_logged
-            self._last_error_logged = key
-        if not dup:
-            self.log("%s出错：%s" % (self._tag(dev), msg), "error")
+            if now - self._retry_logged < RETRY_LOG_GAP:
+                return
+            self._retry_logged = now
+        self.log("%s网络抖了一下（%s），已自动重试成功"
+                 % (self._tag(dev), _brief(exc)), "info")
+
+    def _fetch(self, dev):
+        return xiaomi.conversations(
+            self.cfg.user_id, self.token, self.cfg.client_id,
+            dev["mina_id"], dev["hardware"],
+            int(self.cfg.get("poller", "limit", default=10)),
+            on_retry=lambda exc, n, delay: self._retry_note(exc, n, dev))
 
     def _poll_device(self, dev):
         """拉一台音箱的记录。单台失败只记在自己头上，不影响别的音箱。"""
@@ -370,23 +418,46 @@ class Poller:
             with self._lock:
                 self.state["last_error"] = msg
             return False
-        try:
-            recs = xiaomi.conversations(
-                self.cfg.user_id, self.token, self.cfg.client_id,
-                dev["mina_id"], dev["hardware"],
-                int(self.cfg.get("poller", "limit", default=10)))
-            self._handle(recs, dev)
-        except Exception as exc:
-            msg = str(exc)[:200]
+        # 小米偶尔回一个 code=999（同一台设备、同一个 token，紧接着再要一次就好，
+        # 实测 6~8% 的请求会撞上，和请求频率无关）。这种不该记成「出错」：
+        # 隔 0.4 秒再要一次，连撞三次才当真的有问题
+        recs, err = None, None
+        for attempt in (0, 1, 2):
+            try:
+                recs = self._fetch(dev)
+                err = None
+                break
+            except Exception as exc:
+                err = exc
+                if attempt >= 2 or not _flaky(exc):
+                    break
+                if self._stop.wait(0.4):
+                    break
+        if err is None:
+            try:
+                self._handle(recs, dev)
+            except Exception as exc:
+                err = exc
+        if err is not None:
+            msg = str(err)[:200]
+            fails = int(st.get("fails") or 0) + 1
+            st["fails"] = fails
             st["ok"] = False
             st["last_error"] = msg
             with self._lock:
                 self.state["last_error"] = msg
-            self._error(msg, dev)
+            self._round_device_failed = True
+            if isinstance(err, xiaomi.XiaomiError):
+                self._biz_error = True
+            self._error(msg, dev, fails)
             return False
+        fails = int(st.get("fails") or 0)
+        st["fails"] = 0
         st["ok"] = True
         st["last_ok"] = int(time.time())
         st["last_error"] = ""
+        if fails:
+            self.log("%s已恢复（之前连续失败 %d 次）" % (self._tag(dev), fails), "info")
         return True
 
     def _loop(self):
@@ -408,6 +479,8 @@ class Poller:
                     continue
                 self._logged_in_warned = False
                 try:
+                    self._biz_error = False
+                    self._round_device_failed = False
                     if self.token is None or time.time() - self.token_at > REFRESH:
                         self._refresh_token()
                     devs = self._resolve_devices()
@@ -432,20 +505,23 @@ class Poller:
                         raise xiaomi.XiaomiError(self.state["last_error"] or "所有音箱都拉取失败")
                     self.state["last_ok"] = int(time.time())
                     self.state["last_error"] = ""
-                    if ok_n == len(devs):
-                        # 全部正常才清「已提示过」的记号：
-                        # 一台长期坏、另一台正常时，坏的那台不该每轮都刷一条
-                        with self._lock:
-                            self._last_error_logged = None
+                    self._fail_streak = 0
                 except Exception as exc:
                     msg = str(exc)[:200]
                     self.state["last_error"] = msg
-                    self._error(msg)
-                    self.token = None            # 下轮重新换 token
+                    if not self._round_device_failed:
+                        # 设备级的错误上面已经按台记过了，这里只补「换 token / 设备列表」这类
+                        self._error(msg)
+                    if self._biz_error:
+                        # 只有登录态真失效才重新换 token。网络抖一下跟着换，
+                        # 等于在最脆弱的时候再多打一次登录接口
+                        self.token = None
                     if self._stop.is_set():
                         # 正要停：别在退出前还睡 5~30 秒，前端会一直显示「停止中」
                         break
-                    time.sleep(min(30, 5 + len(msg) // 20))
+                    # 连续全失败时把间隔拉开（5 → 10 → 20 → 30 秒），恢复后立刻回到正常节奏
+                    self._fail_streak = min(self._fail_streak + 1, 4)
+                    self._stop.wait(min(30, 5 * (2 ** (self._fail_streak - 1))))
                     continue
                 # 轮末补足到设定的间隔：一轮已经跑超了（台数多 / 接口慢）就不再多等，
                 # 这时每台本来就已经超过设定周期了，再等只会更慢
