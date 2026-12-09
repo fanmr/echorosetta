@@ -19,6 +19,8 @@ RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱�
 LOG_KEEP_DAYS = 7           # 日志文件保留几天
 RETRY_LOG_GAP = 600         # 「网络抖了一下」这条最多 10 分钟记一次，别自己刷屏
 FAIL_LOUD = 3               # 连续失败几次才升级成 error
+QUIET_AFTER = 600           # 一台音箱这么久没听到话就算「安静」（10 分钟）
+SLOW_INTERVAL = 6.0         # 安静时多久拉一次：省请求、少风控，一听到话立刻回到正常
 
 
 def _brief(exc):
@@ -330,19 +332,26 @@ class Poller:
         return max(1.0, float(self.cfg.get("poller", "interval", default=1.5)))
 
     def _device_gap(self, n):
-        """台与台之间隔多久：把「整轮节奏」摊到各台，而不是每台固定 0.3 秒。
+        """台与台之间的最小间隔。
 
-        原先固定 0.3 秒 + 轮末再等 interval，N 台的每台周期是
-        N×(0.3 + 请求耗时) + interval —— 5 台就 2 秒开外，10 台接近 5 秒，
-        设的 1.5 秒完全失去意义。
-
-        现在 gap = interval / N：一轮总耗时 ≈ interval（请求本身耗时另算），
-        每台仍是「每 interval 被拉一次」。上下限是为了别让请求挤在一起，
-        也别为了一台音箱干等太久。
+        每台现在按自己的「下次该拉的时间」排期（见 _interval_for），这里只负责
+        别把几台挤在同一个瞬间打出去 —— 以前那个「interval / N」是把整轮节奏
+        摊给各台，现在节奏归各台自己，间隔就退化成一条防挤下限。
         """
-        if n <= 1:
-            return 0.0
-        return max(GAP_MIN, min(GAP_MAX, self._interval / n))
+        return GAP_MIN if n > 1 else 0.0
+
+    def _interval_for(self, dev):
+        """这台该多久拉一次：刚说过话就按设定节奏，安静下来就放慢。
+
+        为什么放慢：每台每次都是一次小米云端请求，间隔越短越容易被限流；
+        而半夜没人的时候 1 秒一次纯属浪费。放慢只影响「多久发现新话」，
+        一听到话立刻回到正常节奏，不影响接管。
+        """
+        st = self._device_state(dev)
+        last = float(st.get("last_heard") or 0)
+        if last and time.time() - last < QUIET_AFTER:
+            return self._interval
+        return max(self._interval, SLOW_INTERVAL)
 
     def _tag(self, dev):
         """多台时给日志加前缀，否则看不出是哪台在说话/报错。"""
@@ -364,7 +373,11 @@ class Poller:
                    "name": (dev or {}).get("name") or did,
                    "hardware": (dev or {}).get("hardware") or "",
                    "ok": None, "last_ok": 0, "last_error": "", "records": 0,
-                   "fails": 0}
+                   "fails": 0,
+                   # 排期用：刚启动时给满一个 QUIET_AFTER 的宽限期，
+                   # 别一上来就把还没听到过话的音箱判成「安静」
+                   "last_heard": time.time(), "next_due": 0.0,
+                   "interval": 0.0, "quiet": False}
             self.state["devices"].append(row)
             return row
 
@@ -486,26 +499,39 @@ class Poller:
                     devs = self._resolve_devices()
                     self._sync_devices(devs)
                     t0 = time.time()
-                    gap = self._device_gap(len(devs))
                     ok_n = 0
+                    polled = 0
                     broke = False
-                    for i, dev in enumerate(devs):
+                    for dev in devs:
                         if self._stop.is_set():
                             broke = True
                             break
-                        if self._poll_device(dev):
+                        st = self._device_state(dev)
+                        # 每台按自己的「下次该拉」排期：安静的那台可以隔 6 秒，
+                        # 刚说过话的那台还是 1 秒，不必被别的音箱拖着走
+                        if time.time() < float(st.get("next_due") or 0):
+                            continue
+                        if polled:
+                            self._stop.wait(GAP_MIN)
+                        polled += 1
+                        ok = self._poll_device(dev)
+                        if ok:
                             ok_n += 1
-                        if i < len(devs) - 1:
-                            self._stop.wait(gap)
+                        st = self._device_state(dev)
+                        iv = self._interval if not ok else self._interval_for(dev)
+                        st["interval"] = round(iv, 2)
+                        st["quiet"] = iv > self._interval + 0.01
+                        st["next_due"] = time.time() + iv
                     if broke:
                         # 被叫停时这轮是残的：别拿它的耗时覆盖「上轮」，也别再等
                         break
-                    if not ok_n:
-                        # 一台都没成功：多半是 token 失效，抛出去让外层重置后重试
+                    if polled and not ok_n:
+                        # 真拉过且一台都没成功：多半是 token 失效，抛出去让外层重置后重试
                         raise xiaomi.XiaomiError(self.state["last_error"] or "所有音箱都拉取失败")
-                    self.state["last_ok"] = int(time.time())
-                    self.state["last_error"] = ""
-                    self._fail_streak = 0
+                    if ok_n:
+                        self.state["last_ok"] = int(time.time())
+                        self.state["last_error"] = ""
+                        self._fail_streak = 0
                 except Exception as exc:
                     msg = str(exc)[:200]
                     self.state["last_error"] = msg
@@ -523,12 +549,15 @@ class Poller:
                     self._fail_streak = min(self._fail_streak + 1, 4)
                     self._stop.wait(min(30, 5 * (2 ** (self._fail_streak - 1))))
                     continue
-                # 轮末补足到设定的间隔：一轮已经跑超了（台数多 / 接口慢）就不再多等，
-                # 这时每台本来就已经超过设定周期了，再等只会更慢
+                # 等到「最早该拉的那台」到点：全都安静时这一等就是 6 秒，
+                # 而不是空转一圈又一圈；到点了立刻再跑一轮
                 elapsed = time.time() - t0
-                rest = max(0.0, self._interval - elapsed)
-                # 记「一轮的实际周期」（含轮末等待），而不是纯请求耗时：
-                # 后者在请求很快时接近 0，页面上看不出节奏
+                dues = [float(self._device_state(d).get("next_due") or 0) for d in devs]
+                dues = [d for d in dues if d > 0]
+                if dues:
+                    rest = max(0.0, min(dues) - time.time())
+                else:
+                    rest = max(0.0, self._interval - elapsed)
                 self.state["cycle"] = round(elapsed + rest, 2)
                 self._stop.wait(rest)
         finally:
@@ -546,6 +575,11 @@ class Poller:
             new.append(item)
         if len(self._known) > MAX_KNOWN:
             self._known = set(list(self._known)[-MAX_KNOWN // 2:])
+        if new and dev is not None:
+            # 有动静就立刻回到正常节奏：放慢只该发生在「没人说话」的时候
+            st = self._device_state(dev)
+            st["last_heard"] = time.time()
+            st["quiet"] = False
         cutoff = self._started - 10        # 10 秒容忍：启动瞬间刚说的话仍算新
         skipped = 0
         st = self._device_state(dev) if dev else None
@@ -637,5 +671,6 @@ class Poller:
         s["stopping"] = self._stop.is_set() and self.alive
         s["token_age"] = int(time.time() - self.token_at) if self.token_at else None
         s["interval"] = self._interval
+        s["slow_interval"] = max(self._interval, SLOW_INTERVAL)
         s["device_gap"] = round(self._device_gap(len(self.cfg.devices)), 2)
         return s

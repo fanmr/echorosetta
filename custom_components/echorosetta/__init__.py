@@ -15,12 +15,14 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 
 from . import control
 from .const import (
-    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
-    CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
-    entity_list,
+    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_HUSH,
+    CONF_HUSH_DEFAULT, CONF_MI_ENTITIES, CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE,
+    CONF_VERIFY, DEFAULT_HUSH, DEFAULT_VERIFY, DOMAIN, HUSH_DUCK, HUSH_PAUSE,
+    entity_list, norm_hush,
 )
 
 # 二次确认：这些词算「同意执行」（比对前先去标点、空白和尾部语气词）
@@ -53,6 +55,13 @@ TRACE_TIMEOUT = 2.0
 TRACE_RETRY = 300     # 所有地址都试不通时，这么多秒内不再试（下条指令不会又等超时）
 DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
 RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
+
+# 「闪避」档：把音量压到 0，遮住「打断生效前的那一小段」，补话前再恢复。
+# 原音量必须落盘 —— 进程崩了或者 HA 重启时音量还停在 0，那台音箱就哑了
+# （TrackFerry 也专门做了「程序意外退出，下次启动补上恢复」）。
+DUCK_STORE_KEY = DOMAIN + ".duck"
+DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
+_ducked = {}          # entity_id -> 原音量（内存镜像，落盘见 _duck_save）
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -181,6 +190,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data = {**entry.data, **entry.options}
     webhook_id = data.get("webhook_id")
 
+    # 上次「闪避」压了音量、还没还回去就重启了：先把音量还原，
+    # 否则那台音箱会一直哑着，用户只会觉得「集成把音箱弄坏了」
+    await _duck_restore_leftovers(hass)
+
     if not webhook_id:
         webhook_id = webhook.async_generate_id()
         hass.config_entries.async_update_entry(entry, data={**entry.data, "webhook_id": webhook_id})
@@ -228,6 +241,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             pass
     if not hass.data.get(DOMAIN):
         hass.services.async_remove(DOMAIN, SERVICE_SIMULATE)
+    # 重载时音量可能正压在 0：还回去，别让「改个设置」把音箱弄哑
+    for eid in list(_ducked):
+        await _unduck(hass, eid)
     return True
 
 
@@ -256,6 +272,8 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
 
     info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
     info["_tr"] = tr        # _act / _execute 直接往里填，省得一路传参数
+    info["_opts"] = opts    # 压住小爱的档位在设置里，_hush_and_say 要按台查
+    info["_dev_name"] = device_name
 
     # 同一台音箱的 rid 才算重复：不同房间各自听到的是两条独立的事件
     rid = (payload.get("rid") or "").strip()
@@ -882,6 +900,143 @@ def _ask_text(names):
     return ""
 
 
+def _duck_store(hass):
+    """压音量状态的落盘句柄（按 hass 存，测试里换 hass 不会串）。"""
+    holder = hass.data.setdefault(DOMAIN + "_duck", {})
+    store = holder.get("store")
+    if store is None:
+        store = Store(hass, 1, DUCK_STORE_KEY)
+        holder["store"] = store
+    return store
+
+
+async def _duck_save(hass):
+    try:
+        await _duck_store(hass).async_save(dict(_ducked))
+    except Exception as exc:      # noqa: BLE001 —— 存不下最多是重启后音量回不来
+        _LOGGER.debug("保存压音量状态失败: %s", exc)
+
+
+async def _duck_restore_leftovers(hass):
+    """启动时把上次没恢复的音量还回去。
+
+    只在「现在还是 0」时才动：用户自己把音量调到 0 是另一回事，别擅自改。
+    """
+    try:
+        data = await _duck_store(hass).async_load()
+    except Exception as exc:      # noqa: BLE001
+        _LOGGER.debug("读压音量状态失败: %s", exc)
+        return 0
+    if not isinstance(data, dict) or not data:
+        return 0
+    n = 0
+    for eid, vol in data.items():
+        try:
+            level = float(vol)
+        except (TypeError, ValueError):
+            continue
+        state = hass.states.get(str(eid))
+        cur = (state.attributes or {}).get("volume_level") if state is not None else None
+        if not isinstance(cur, (int, float)) or float(cur) > 0.01:
+            continue
+        try:
+            await hass.services.async_call(
+                "media_player", "volume_set",
+                {"entity_id": str(eid), "volume_level": level}, blocking=True)
+            n += 1
+            _LOGGER.warning("上次压音量没来得及恢复，已把 %s 的音量还原到 %.2f", eid, level)
+        except Exception as exc:      # noqa: BLE001
+            _LOGGER.debug("还原 %s 音量失败: %s", eid, exc)
+    _ducked.clear()
+    await _duck_save(hass)
+    return n
+
+
+async def _duck(hass, speaker):
+    """把音量压到 0。返回 True 表示压住了；拿不到当前音量就返回 False。"""
+    state = hass.states.get(speaker)
+    vol = (state.attributes or {}).get("volume_level") if state is not None else None
+    if not isinstance(vol, (int, float)) or float(vol) <= 0.01:
+        # 没有音量属性（老固件 / 非 media_player），或者本来就是静音：
+        # 退回「只暂停」，别把音量记成 0 又去恢复成 0
+        return False
+    _ducked[speaker] = float(vol)
+    await _duck_save(hass)
+    try:
+        await hass.services.async_call(
+            "media_player", "volume_set",
+            {"entity_id": speaker, "volume_level": 0}, blocking=True)
+    except Exception as exc:      # noqa: BLE001
+        _ducked.pop(speaker, None)
+        await _duck_save(hass)
+        _LOGGER.debug("压低音量失败（%s）: %s", speaker, exc)
+        return False
+    return True
+
+
+async def _unduck(hass, speaker):
+    """把音量还回去。没压过就什么都不做（幂等）。"""
+    vol = _ducked.pop(speaker, None)
+    if vol is None:
+        return
+    await _duck_save(hass)
+    try:
+        await hass.services.async_call(
+            "media_player", "volume_set",
+            {"entity_id": speaker, "volume_level": vol}, blocking=True)
+    except Exception as exc:      # noqa: BLE001
+        _LOGGER.warning("恢复音量失败（%s）: %s", speaker, exc)
+
+
+def _schedule_unduck(hass, speaker, delay=DUCK_HOLD):
+    """纯停嘴时延迟恢复：小爱多半还在说，压一会儿再还回去。"""
+    loop = getattr(hass, "loop", None)
+    create = getattr(hass, "async_create_task", None)
+    if loop is None or create is None:
+        return False
+
+    def _fire():
+        create(_unduck(hass, speaker))
+
+    try:
+        loop.call_later(delay, _fire)
+        return True
+    except Exception as exc:      # noqa: BLE001
+        _LOGGER.debug("排恢复音量失败: %s", exc)
+        return False
+
+
+def _hush_mode(hass, speaker, info=None):
+    """这台音箱该用哪一档：先看单独指定的，再看默认。
+
+    单独指定的 key 可以是实体 ID，也可以是采集器报上来的音箱名
+    （「北卧音箱」）—— 后者才是用户在设置页里看得见的名字。
+    """
+    opts = (info or {}).get("_opts") or {}
+    modes = opts.get(CONF_HUSH)
+    if isinstance(modes, dict) and modes:
+        keys = [str(speaker or "")]
+        state = hass.states.get(speaker) if speaker else None
+        if state is not None:
+            fname = (state.attributes or {}).get("friendly_name")
+            if fname:
+                keys.append(str(fname))
+        dev = (info or {}).get("_dev_name")
+        if dev:
+            keys.append(str(dev))
+        keys = [k for k in keys if k]
+        for key in keys:
+            if key in modes:
+                return norm_hush(modes[key])
+        # 名字对不上整串时退一步：HA 里的名字常是「北卧音箱 音箱」，用户只会写「北卧音箱」
+        for key in keys:
+            for name, mode in modes.items():
+                name = str(name or "")
+                if len(name) >= 2 and (name in key or key in name):
+                    return norm_hush(mode)
+    return norm_hush(opts.get(CONF_HUSH_DEFAULT))
+
+
 async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
                         info: dict | None = None) -> None:
     """打断音箱正在说的话，再补一句。失败不影响主流程。
@@ -889,17 +1044,46 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
     speaker / notify 由 _pick_entity 按「哪台音箱听到的」选出来，
     可能为空（多台但名字对不上）——那时就只执行、不吭声。
 
+    压住小爱有两种做法（按音箱选，见 const.HUSH_*）：
+      · 温和：只 media_pause。L17A 这类能正常暂停的够用；
+      · 闪避：先把音量压到 0，再暂停；补话前把音量还回去。
+        拉云端记录天生比小爱慢 1~2 秒，等我们动手时它已经在说了，
+        而 pause 在 L05C 这类老音箱上是空转（状态永远停在 on）。
+        音量归零能把「打断生效前的那一小段」直接遮掉。
+
     说话这段时间记在 info 里：小米云常把同一句记两条，第二条会在我们开口后
     一两秒才到，不挡住它，那声「只停嘴」就会把我们刚说的一半掐掉。
     """
+    mode = None
+    ducked = False
     if speaker and not str(speaker).startswith("notify."):
-        try:
-            await hass.services.async_call(
-                "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
-            if notify and text:      # 只为补句留缓冲；纯打断不用等
-                await asyncio.sleep(0.2)
-        except Exception as exc:
-            _LOGGER.debug("暂停音箱失败: %s", exc)
+        mode = _hush_mode(hass, speaker, info)
+
+        async def _pause():
+            try:
+                await hass.services.async_call(
+                    "media_player", "media_pause", {"entity_id": speaker}, blocking=True)
+            except Exception as exc:      # noqa: BLE001
+                _LOGGER.debug("暂停音箱失败: %s", exc)
+
+        # 两个云命令并发发出去：先压音量、再暂停，串行会白白多等一个往返
+        jobs = [_pause()]
+        if mode == HUSH_DUCK:
+            jobs.insert(0, _duck(hass, speaker))
+        results = await asyncio.gather(*jobs, return_exceptions=True)
+        if mode == HUSH_DUCK:
+            ducked = results[0] is True      # 异常对象也是真值，这里必须比 is True
+
+        if ducked:
+            if text:
+                # 恢复音量要赶在自己开口之前：晚一点小爱就漏出来了，
+                # 早一点我们这句又变成静音
+                await _unduck(hass, speaker)
+            elif not _schedule_unduck(hass, speaker):
+                await _unduck(hass, speaker)
+        elif text:
+            await asyncio.sleep(0.2)      # 纯暂停时留一点生效时间
+
     if notify and text:
         try:
             await hass.services.async_call(
@@ -917,6 +1101,8 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
         if tr is not None and not tr.get("hush"):
             tr["hush"] = {"ok": bool(speaker), "text": text or "",
                           "quiet": not (speaker and notify and text),
+                          "mode": mode or "",
+                          "duck": ducked,
                           "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
 
 

@@ -62,6 +62,28 @@ mod("aiohttp", ClientTimeout=lambda *a, **k: None)
 mod("homeassistant.helpers.aiohttp_client", async_get_clientsession=lambda hass: None)
 
 
+class _Store:
+    """压音量状态落盘用的 Store 桩：内存里存一份就够。"""
+
+    def __init__(self, hass, version, key):
+        self.hass, self.key = hass, key
+        self._data = (getattr(hass, "_store_data", None) or {}).get(key)
+
+    async def async_load(self):
+        return self._data
+
+    async def async_save(self, data):
+        self._data = data
+        store = getattr(self.hass, "_store_data", None)
+        if store is None:
+            store = {}
+            self.hass._store_data = store
+        store[self.key] = data
+
+
+mod("homeassistant.helpers.storage", Store=_Store)
+
+
 class _Cfg:
     def __init__(self, **kw):
         self.__dict__.update(kw)

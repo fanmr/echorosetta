@@ -120,7 +120,8 @@ async function refreshStatus() {
     : ('约 ' + Math.max(1, Math.round(p.token_age / 60)) + ' 分钟前刷新'));
   const pace = [];
   if (p.interval) pace.push('每台 ' + p.interval + ' 秒');
-  if (devs.length > 1 && p.device_gap) pace.push('台间 ' + p.device_gap + ' 秒');
+  const quietN = devs.filter((d) => d.quiet).length;
+  if (quietN) pace.push(quietN + ' 台安静中 ' + (p.slow_interval || 6) + ' 秒');
   if (p.cycle) pace.push('实际一轮 ' + p.cycle + ' 秒');
   text('st-pace', pace.join(' · ') || '—');
   text('st-lastok', p.last_ok ? new Date(p.last_ok * 1000).toLocaleTimeString() : '—');
@@ -256,10 +257,13 @@ function renderTakeover(tr) {
   if (tr.action || tr.kind === 'confirm') {
     // 真插了手：重点说「压没压住、说了什么」
     const said = h.text || '打断了小爱，没有补话';
+    const mode = h.mode === 'duck'
+      ? (h.duck ? '闪避：先压音量再停' : '闪避：这台没有音量控制，退回只暂停')
+      : (h.mode === 'pause' ? '温和：只暂停' : '');
     return flowStep({
       mark: 'ok', label: 'EchoRosetta 接手',
       body: h.ok ? said : '没配到这台音箱，只执行、没吭声',
-      note: h.ok ? '先按停小爱那句，再用这台音箱补一句' : '',
+      note: h.ok ? (mode || '先按停小爱那句，再用这台音箱补一句') : '',
     });
   }
 
@@ -598,7 +602,7 @@ let cfgSig = '';
 function readCfgForm() {
   return {
     poller: {
-      interval: parseFloat($('cf-interval').value) || 1.5,
+      interval: parseFloat($('cf-interval').value) || 1.0,
       limit: parseInt($('cf-limit').value, 10) || 10,
     },
     sinks: {

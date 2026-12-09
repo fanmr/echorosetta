@@ -190,7 +190,8 @@
           <span>每台间隔（秒）</span>
           <input type="number" id="cf-interval" min="1" max="60" step="0.5" inputmode="decimal">
         </label>
-        <p class="note">默认 1.5 秒，和真人对话的节奏差不多。接口慢或者台数多时，
+        <p class="note">默认 1 秒，能早一点发现你刚说的话。一台音箱安静 10 分钟后会自动放慢到
+          6 秒（省请求、少风控），一听到话立刻回到 1 秒。接口慢或者台数多时，
           一轮跑不完会自动顺延，状态页能看到实际节奏。</p>
       </div>
     </div>

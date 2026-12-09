@@ -9,10 +9,11 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .const import (
-    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
-    CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE, CONF_VERIFY, CONF_WEBHOOK_ID,
-    CONF_WEBHOOK_URL, DEFAULT_NAME, DEFAULT_VERIFY, DOMAIN, SUPPORTED_DOMAINS,
-    aliases_text, entity_list, parse_aliases,
+    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_HUSH,
+    CONF_HUSH_DEFAULT, CONF_MI_ENTITIES, CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE,
+    CONF_VERIFY, CONF_WEBHOOK_ID, CONF_WEBHOOK_URL, DEFAULT_HUSH, DEFAULT_NAME,
+    DEFAULT_VERIFY, DOMAIN, HUSH_DUCK, HUSH_LABEL, HUSH_PAUSE, SUPPORTED_DOMAINS,
+    aliases_text, entity_list, hush_text, norm_hush, parse_aliases, parse_hush,
 )
 from .control import MI_HARD_PLATFORMS, find_speaker, norm_name, speaker_hit
 
@@ -165,6 +166,12 @@ def _base_schema(hass, cur=None):
                 mode=selector.NumberSelectorMode.BOX)),
         vol.Optional(CONF_CONFIRM, default=confirm):
             _entity_picker(allowed),
+        vol.Optional(CONF_HUSH_DEFAULT,
+                     default=norm_hush(cur.get(CONF_HUSH_DEFAULT))):
+            vol.In({HUSH_PAUSE: "温和：只暂停小爱",
+                    HUSH_DUCK: "闪避：先把音量压到 0（推荐）"}),
+        vol.Optional(CONF_HUSH, default=hush_text(cur.get(CONF_HUSH))):
+            selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
         vol.Optional(CONF_TRACE, default=str(cur.get(CONF_TRACE) or "")):
             selector.TextSelector(selector.TextSelectorConfig()),
         vol.Optional(CONF_ENABLED, default=cur.get(CONF_ENABLED, True)):
@@ -177,6 +184,10 @@ def _clean(user_input):
     data = dict(user_input or {})
     if CONF_ALIASES in data:
         data[CONF_ALIASES] = parse_aliases(data[CONF_ALIASES])
+    if CONF_HUSH in data:
+        data[CONF_HUSH] = parse_hush(data[CONF_HUSH])
+    if CONF_HUSH_DEFAULT in data:
+        data[CONF_HUSH_DEFAULT] = norm_hush(data[CONF_HUSH_DEFAULT])
     for key in (CONF_WEBHOOK_URL, CONF_WEBHOOK_ID):
         data.pop(key, None)
     return data
@@ -211,6 +222,12 @@ def _summary(hass, cur):
     aliases = (cur or {}).get(CONF_ALIASES)
     if isinstance(aliases, dict) and aliases:
         parts.append("别名 %d 条" % len(aliases))
+    hush = (cur or {}).get(CONF_HUSH)
+    default = HUSH_LABEL.get(norm_hush((cur or {}).get(CONF_HUSH_DEFAULT)), "闪避")
+    if isinstance(hush, dict) and hush:
+        parts.append("压小爱 %s（%d 台另设）" % (default, len(hush)))
+    else:
+        parts.append("压小爱 %s" % default)
     return " · ".join(parts)
 
 

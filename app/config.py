@@ -17,7 +17,7 @@ DEFAULTS = {
     # 0.3.x 的单台配置。新代码不再写它，只为「降级回 0.3.x 时还能继续跑」留着，
     # 首次启动会把它迁进 devices，之后两边不再同步
     "device": {"miot_did": "", "mina_id": "", "hardware": "", "name": ""},
-    "poller": {"interval": 1.5, "limit": 10, "running": True},
+    "poller": {"interval": 1.0, "limit": 10, "running": True},
     "sinks": {
         "jsonl": {"enabled": True},
         "webhook": {"enabled": False, "url": "", "timeout": 8},
