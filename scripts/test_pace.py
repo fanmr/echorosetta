@@ -60,7 +60,7 @@ check("设得太小也不低于 1 秒", p2._interval == 1.0, p2._interval)
 check("单台没有台间间隔", p._device_gap(1) == 0.0, p._device_gap(1))
 check("多台留一条防挤下限", p._device_gap(2) == poller_mod.GAP_MIN, p._device_gap(2))
 
-print("\n安静就放慢")
+print("\n安静也不放慢")
 real_quiet = poller_mod.QUIET_AFTER
 poller_mod.QUIET_AFTER = 0.3
 
@@ -68,8 +68,9 @@ st = p._device_state(D1)
 check("刚建出来按正常节奏（有宽限期）", p._interval_for(D1) == 1.0, p._interval_for(D1))
 
 st["last_heard"] = time.time() - 1.0
-check("安静下来变成 6 秒",
-      p._interval_for(D1) == poller_mod.SLOW_INTERVAL, p._interval_for(D1))
+check("安静下来也不放慢", p._interval_for(D1) == p._interval, p._interval_for(D1))
+check("放慢那档现在就是 1 秒（等于取消）",
+      poller_mod.SLOW_INTERVAL == 1.0, poller_mod.SLOW_INTERVAL)
 check("不会比设定值还快", p._interval_for(D1) >= p._interval, p._interval_for(D1))
 
 # 听到一句话：立刻回到正常节奏
@@ -79,12 +80,14 @@ p._handle([{"requestId": "r-first", "time": 0, "query": "开灯",
 check("一听到话就回到 1 秒", p._interval_for(D1) == 1.0, p._interval_for(D1))
 check("安静标记也清了", st.get("quiet") is False, st)
 
-# 同一条记录再报一次（小米云常重复上报）不该把「安静」续命
+# 同一条记录再报一次（小米云常重复上报）不该算「又说了话」
 st["last_heard"] = time.time() - 1.0
+before_heard = st["last_heard"]
 p._handle([{"requestId": "r-first", "time": 0, "query": "开灯",
             "answers": []}], D1)
-check("重复记录不算动静", p._interval_for(D1) == poller_mod.SLOW_INTERVAL,
-      p._interval_for(D1))
+check("重复记录不算动静（没推进 last_heard）",
+      st["last_heard"] == before_heard, st["last_heard"])
+check("重复记录也不改节奏", p._interval_for(D1) == p._interval, p._interval_for(D1))
 
 poller_mod.QUIET_AFTER = real_quiet
 

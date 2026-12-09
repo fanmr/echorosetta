@@ -20,9 +20,10 @@ LOG_KEEP_DAYS = 7           # 日志文件保留几天
 RETRY_LOG_GAP = 600         # 「网络抖了一下」这条最多 10 分钟记一次，别自己刷屏
 FAIL_LOUD = 3               # 连续失败几次才升级成 error
 QUIET_AFTER = 600           # 一台音箱这么久没听到话就算「安静」（10 分钟）
-SLOW_INTERVAL = 2.0         # 安静时多久拉一次：省点请求，一听到话立刻回到正常。
-                            # 别调大：安静很久后的第一句恰恰是最需要快的那一次，
-                            # 6 秒会把小爱那句完整放完（实测 19:30:04 的记录 6 秒后才读到）
+SLOW_INTERVAL = 1.0         # 安静时也不放慢（原来放到 6 秒，实测有害）。
+                            # 放慢惩罚的恰恰是「久不说话后的第一句」——那一次最需要快：
+                            # 6 秒会把小爱整句放完，2 秒也会让它多半句（20:09 客厅剩 4 个字，
+                            # 紧接着 20:10 不放慢的那次只剩 1 个字）。留着常量，以后要开只改这里
 
 
 def _brief(exc):
@@ -343,11 +344,11 @@ class Poller:
         return GAP_MIN if n > 1 else 0.0
 
     def _interval_for(self, dev):
-        """这台该多久拉一次：刚说过话就按设定节奏，安静下来就放慢。
+        """这台该多久拉一次。现在恒等于设定节奏（默认 1 秒）。
 
-        为什么放慢：每台每次都是一次小米云端请求，间隔越短越容易被限流；
-        而半夜没人的时候 1 秒一次纯属浪费。放慢只影响「多久发现新话」，
-        一听到话立刻回到正常节奏，不影响接管。
+        曾经在这里做「安静放慢」省请求，实测是负优化：安静很久后的第一句
+        是我们唯一在意的场景，放慢等于让那一句完整播完才轮到我们压。
+        SLOW_INTERVAL 留着但等于 1 秒，以后多台/被限流时再调大。
         """
         st = self._device_state(dev)
         last = float(st.get("last_heard") or 0)
@@ -509,7 +510,7 @@ class Poller:
                             broke = True
                             break
                         st = self._device_state(dev)
-                        # 每台按自己的「下次该拉」排期：安静的那台可以隔 2 秒，
+                        # 每台按自己的「下次该拉」排期：慢的那台可以隔一会儿，
                         # 刚说过话的那台还是 1 秒，不必被别的音箱拖着走
                         if time.time() < float(st.get("next_due") or 0):
                             continue
@@ -551,7 +552,7 @@ class Poller:
                     self._fail_streak = min(self._fail_streak + 1, 4)
                     self._stop.wait(min(30, 5 * (2 ** (self._fail_streak - 1))))
                     continue
-                # 等到「最早该拉的那台」到点：全都安静时这一等就是 2 秒，
+                # 等到「最早该拉的那台」到点：全都 1 秒时这一等就是 1 秒，
                 # 而不是空转一圈又一圈；到点了立刻再跑一轮
                 elapsed = time.time() - t0
                 dues = [float(self._device_state(d).get("next_due") or 0) for d in devs]
