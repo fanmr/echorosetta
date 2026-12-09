@@ -1,0 +1,45 @@
+name: Release
+
+# 打 tag（v0.5.0 这种）就自动建 Release，并把 make_release.py 产出的
+# tar.gz + sha256 传上去。采集器的「检查更新」只读 releases/latest，
+# 光有 tag 没有 Release 是看不到的，所以这一步必须自动跑。
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: 建 Release 并上传发布包
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 打发布包
+        run: python scripts/make_release.py
+
+      - name: 建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          ver="${tag#v}"
+          notes="docs/releases/${ver}.md"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag 已存在，只补资产"
+            gh release upload "$tag" dist/*.tar.gz dist/*.tar.gz.sha256 --clobber
+            exit 0
+          fi
+          if [ -f "$notes" ]; then
+            gh release create "$tag" dist/*.tar.gz dist/*.tar.gz.sha256 \
+              --title "EchoRosetta ${ver}" --notes-file "$notes"
+          else
+            gh release create "$tag" dist/*.tar.gz dist/*.tar.gz.sha256 \
+              --title "EchoRosetta ${ver}" --generate-notes
+          fi
