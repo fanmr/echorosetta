@@ -78,7 +78,7 @@ DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
 # 说全了」）。而音箱是**排队播**的 —— 实测我们的「好的」「关了」本来就排在小爱
 # 后面才出声，压久一点并不会让回话更晚，纯粹把它的废话静音掉。
 DUCK_MASK = 0.6           # 最少压这么久：短回复（「好的」两个字）这就够
-DUCK_MASK_MAX = 6.0       # 最多压这么久：再长的回复也不让回话拖到 6 秒开外
+DUCK_MASK_MAX = 2.5       # 最多压这么久：压太久反而错过「我们插话打断它」的窗口
 SPEECH_SEC_PER_CHAR = 0.22    # 小爱说话的语速估算（秒/字）
 # 记录里那句「小爱什么时候说的」到我们动手之间隔着采集轮询 + 推送，
 # 实测 1~7 秒不等（19:13 那次 7 秒）。超过这个数就当它早念完了：
@@ -1168,6 +1168,21 @@ def _payload_time(t) -> float:
         return 0.0
 
 
+def _is_talking(hass, speaker) -> bool:
+    """这台音箱此刻是不是正在出声（state == playing）。
+
+    小爱的对话回复会把它推到 playing，说完回落 on/unknown。拿这个当「还在说」
+    的信号比按字数推靠谱：记录时间跟实际播报对不上（实测同一天里，19:30 那次
+    记录和开口同一秒，19:44 那次设备 19:44:20 就变 on 了、记录 19:44:26 才写）。
+    它已经不在说的时候还压 5 秒，只是让用户白等。
+    """
+    try:
+        st = hass.states.get(speaker)
+    except Exception:      # noqa: BLE001
+        return False
+    return st is not None and str(getattr(st, "state", "")) == "playing"
+
+
 def _mask_len(info) -> float:
     """这一轮要把音量压多久：按小爱那句回复的**整句**时长算，不扣「已经过去多久」。
 
@@ -1202,6 +1217,7 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
     if not speaker or str(speaker).startswith("notify."):
         _trace_hush(info, None, False, speaker)
         return None, False
+    talking = _is_talking(hass, speaker)     # 压之前它是不是正在出声（回执里留证）
     mode = _hush_mode(hass, speaker, info)
 
     async def _pause():
@@ -1228,7 +1244,7 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
             DUCK_HOLD, (mask or 0) + 0.5)
         if not _schedule_unduck(hass, speaker, delay):
             await _unduck(hass, speaker)
-    _trace_hush(info, mode, ducked, speaker, mask)
+    _trace_hush(info, mode, ducked, speaker, mask, talking)
     return mode, ducked
 
 
@@ -1261,7 +1277,7 @@ async def _speak(hass: HomeAssistant, speaker, notify, text: str,
     _trace_said(info, text)
 
 
-def _trace_hush(info, mode, ducked, speaker, mask=None) -> None:
+def _trace_hush(info, mode, ducked, speaker, mask=None, talking=None) -> None:
     """回执第三步：压没压住、用的哪档、压了多久。只记第一次，别被后面的「只停嘴」盖掉。"""
     if info is None:
         return
@@ -1271,6 +1287,7 @@ def _trace_hush(info, mode, ducked, speaker, mask=None) -> None:
     tr["hush"] = {"ok": bool(speaker), "text": "", "quiet": not speaker,
                   "mode": mode or "", "duck": bool(ducked),
                   "mask": round(float(mask), 1) if mask else 0,
+                  "talking": bool(talking) if talking is not None else None,
                   "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
 
 

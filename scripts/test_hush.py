@@ -376,24 +376,26 @@ _LONG = "没有发现可以操作的洗衣机，先去米家绑定设备吧"    
 
 check("短回复（「好的」两个字）只压最小那档",
       init.DUCK_MASK <= mask_of("好的", 1.0) <= 0.8, mask_of("好的", 1.0))
-check("长回复按字数整句算：22 字 ≈ 5.1 秒",
-      5.0 <= mask_of(_LONG) <= 5.3, mask_of(_LONG))
+check("长回复按字数算，但封顶 DUCK_MASK_MAX",
+      mask_of(_LONG) == init.DUCK_MASK_MAX, mask_of(_LONG))
 # 12-10 实测：19:13:37 的记录、19:13:44 才动手（差 7 秒），用户只漏了开头两个字
 # —— 说明小爱的播报并不跟着采集延迟走。以前按「已过去 7 秒」扣减，直接回落到
 # 0.6 秒，整句全听见。
-check("晚到 3 秒照样整句压（播放不跟采集延迟走）",
-      5.0 <= mask_of(_LONG, 3.0) <= 5.3, mask_of(_LONG, 3.0))
-check("晚到 7 秒（就是那次实测）也照样整句压",
-      5.0 <= mask_of(_LONG, 7.0) <= 5.3, mask_of(_LONG, 7.0))
+check("晚到 3 秒照样压满（播放不跟采集延迟走）",
+      mask_of(_LONG, 3.0) == init.DUCK_MASK_MAX, mask_of(_LONG, 3.0))
+check("晚到 7 秒（就是那次实测）也照样压满",
+      mask_of(_LONG, 7.0) == init.DUCK_MASK_MAX, mask_of(_LONG, 7.0))
 check("实在到得太晚（>12 秒）就不压了：它早念完了，压住只是白等",
       mask_of(_LONG, 15.0) == init.DUCK_MASK, mask_of(_LONG, 15.0))
-check("超长回复不无限压：封顶 6 秒",
+check("超长回复不无限压：封顶 DUCK_MASK_MAX",
       mask_of("啊" * 60) == init.DUCK_MASK_MAX, mask_of("啊" * 60))
 check("没有回复文本 → 最小遮罩", mask_of("") == init.DUCK_MASK, mask_of(""))
 check("老采集器不带 t → 仍按字数压（宁可多压，别漏）",
-      4.5 <= mask_of("啊" * 20, heard=False) <= 6.0,
+      mask_of("啊" * 20, heard=False) == init.DUCK_MASK_MAX,
       mask_of("啊" * 20, heard=False))
 check("两句之间留够间隔（0.8 秒实测被听成一句）", init.ACK_GAP >= 1.2, init.ACK_GAP)
+check("封顶不超过 3 秒：压太久会错过「我们插话打断它」的窗口",
+      init.DUCK_MASK_MAX <= 3.0, init.DUCK_MASK_MAX)
 
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:
