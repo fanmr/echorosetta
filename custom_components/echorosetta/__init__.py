@@ -78,8 +78,12 @@ DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
 # 说全了」）。而音箱是**排队播**的 —— 实测我们的「好的」「关了」本来就排在小爱
 # 后面才出声，压久一点并不会让回话更晚，纯粹把它的废话静音掉。
 DUCK_MASK = 0.6           # 最少压这么久：短回复（「好的」两个字）这就够
-DUCK_MASK_MAX = 5.0       # 最多压这么久：再长的回复也不让回话拖到 5 秒开外
+DUCK_MASK_MAX = 6.0       # 最多压这么久：再长的回复也不让回话拖到 6 秒开外
 SPEECH_SEC_PER_CHAR = 0.22    # 小爱说话的语速估算（秒/字）
+# 记录里那句「小爱什么时候说的」到我们动手之间隔着采集轮询 + 推送，
+# 实测 1~7 秒不等（19:13 那次 7 秒）。超过这个数就当它早念完了：
+# 再压也盖不着已经过去的声，只会白等。
+LATE_GIVE_UP = 12.0
 # 「好的」和结果那半句之间至少隔这么久。
 # 设备秒回时回查 0 毫秒就命中，两句会挤在一起 ——「好的」说了一半就被「开了」
 # 截断，听起来像「好…开了」。0.8 秒实测还是被听成一句「好的，关了」，拉到 1.5 秒。
@@ -1136,17 +1140,23 @@ def _payload_time(t) -> float:
 
 
 def _mask_len(info) -> float:
-    """这一轮要把音量压多久：压到小爱把那句回复说完。
+    """这一轮要把音量压多久：按小爱那句回复的**整句**时长算，不扣「已经过去多久」。
 
-    采集器推过来时小爱已经说了 1~2 秒，所以算的是「还剩多少」；
-    短回复（「好的」两个字）压最小那档就够，长回复按字数往上加，最多 5 秒。
+    为什么不能扣：`t` 是记录时间，到我们动手之间隔着采集轮询 + 推送，实测
+    1~7 秒不等，而小爱的**播报**并不跟着这段延迟走 —— 19:13:37 的记录，19:13:44
+    才动手（差 7 秒），用户听到的却是「只漏了开头两个字」，说明那一刻它才刚开口。
+    按「记录时间到现在」扣减，晚到 7 秒就直接回落到 0.6 —— 等于没压，整句全听见。
+
+    实在到得太晚（超过 LATE_GIVE_UP）才放弃：那时它早念完了，压住只是白等。
     """
     ans = str((info or {}).get("_answer") or "")
-    heard_at = float((info or {}).get("_heard_at") or 0)
-    if not ans or not heard_at:
+    if not ans:
         return DUCK_MASK
-    left = SPEECH_SEC_PER_CHAR * len(ans) - (time.time() - heard_at)
-    return min(DUCK_MASK_MAX, max(DUCK_MASK, left + 0.15))
+    heard_at = float((info or {}).get("_heard_at") or 0)
+    if heard_at and time.time() - heard_at > LATE_GIVE_UP:
+        return DUCK_MASK
+    full = SPEECH_SEC_PER_CHAR * len(ans) + 0.3
+    return min(DUCK_MASK_MAX, max(DUCK_MASK, full))
 
 
 async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
