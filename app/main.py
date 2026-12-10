@@ -267,7 +267,10 @@ def _log_trace(body, prev=None):
                        % (tag, what, svc, body.get("error") or "调用失败"), "error")
         else:
             pwr = "，先开了电源" if act.get("power") else ""
-            poller.log("HA · 接管%s：%s%s%s%s" % (tag, what, svc, pwr, _said()))
+            # 「关闭」时机器本来就没在洗，集成会跳过一次「确定要关闭吗」，
+            # 日志里说一声，免得以为是确认那一步坏了
+            idle = "，没在洗、没再问" if body.get("idle_off") else ""
+            poller.log("HA · 接管%s：%s%s%s%s%s" % (tag, what, svc, pwr, idle, _said()))
     elif body.get("kind") == "confirm" and prev.get("kind") != "confirm":
         h = body.get("hush") if isinstance(body.get("hush"), dict) else {}
         ask = str(h.get("text") or "").strip()

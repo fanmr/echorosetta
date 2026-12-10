@@ -11,6 +11,8 @@ __pycache__/
 *.tgz
 dist/
 qr_test.png
+# 排查时从 NAS 导出的快照（回执 _tr.json、日志 _logs.json、状态 _status.json）
+_*.json
 
 # 本地私有：部署细节（含 webhook id、NAS 路径、账号 id），不进仓库
 .workbuddy/

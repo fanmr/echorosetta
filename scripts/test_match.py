@@ -596,13 +596,23 @@ check("问句是「确定要启动…」",
 h = asyncio.run(seq([("启动洗干", "客厅音箱"), ("启动洗干", "客厅音箱")]))
 check("确认后先开电源、再按启停", acts_e(h) == [WASH_DRY, WASH_DRY_STOP], acts_e(h))
 
-# 说「关闭洗衣机」：也确认；只关，不顺手开别的
+# 说「关闭洗衣机」：机器没在洗（待机 / 已关）就不问了 —— 关它不会打断任何事，
+# 再问一句纯属添乱。只关，不顺手开别的。
 h = asyncio.run(seq([("关闭洗干", "客厅音箱")]))
-check("关闭也要确认", bool(pend_of(h)) and not acts(h), (pend_of(h), acts(h)))
-check("关闭的问句是「确定要关闭…」",
-      any("确定要关闭" in (m or "") for m in said(h)), said(h))
-h = asyncio.run(seq([("关闭洗干", "客厅音箱"), ("关闭洗干", "客厅音箱")]))
-check("确认后只发关闭", acts(h) == ["switch.turn_off"], acts(h))
+check("机器待机 → 关闭不再问", not pend_of(h), pend_of(h))
+check("机器待机 → 直接关", acts(h) == ["switch.turn_off"], acts(h))
+
+# 机器正在洗：照旧问；答完只发关闭
+states[WASH_DRY_STOP].state = "on"
+try:
+    h = asyncio.run(seq([("关闭洗干", "客厅音箱")]))
+    check("正在洗 → 关闭仍要确认", bool(pend_of(h)) and not acts(h), (pend_of(h), acts(h)))
+    check("关闭的问句是「确定要关闭…」",
+          any("确定要关闭" in (m or "") for m in said(h)), said(h))
+    h = asyncio.run(seq([("关闭洗干", "客厅音箱"), ("关闭洗干", "客厅音箱")]))
+    check("确认后只发关闭", acts(h) == ["switch.turn_off"], acts(h))
+finally:
+    states[WASH_DRY_STOP].state = "off"
 
 # 清单里只填「启停」，说启动照样要确认（按设备比，不按单个实体比）
 h = asyncio.run(seq([("启动洗干", "客厅音箱")], {"confirm_entities": [WASH_DRY_STOP]}))
@@ -611,6 +621,53 @@ check("清单只填启停 → 启动仍要确认", bool(pend_of(h)) and not acts
 # 不在清单里：说启动就直接启动（先电源、后启停）
 h = asyncio.run(seq([("启动洗干", "客厅音箱")], {"confirm_entities": []}))
 check("不确认的设备 → 启动直接执行", acts_e(h) == [WASH_DRY, WASH_DRY_STOP], acts_e(h))
+
+print("\n== 「关闭」时机器到底在不在洗 ==")
+
+# 单独一套夹具：给复式洗衣机配一个「运行状态」sensor（NAS 上真有这个实体，
+# 美的 running_status：off/standby/start/pause/end/fault/delay）
+RUN_SENSOR = "sensor.fu_shi_gun_tong_xi_yi_ji_yun_xing_zhuang_tai"
+ents_run = ents + [Entry(RUN_SENSOR, "运行状态", "a-bath", "d-duplex")]
+states_run = dict(states)
+states_run[RUN_SENSOR] = State(RUN_SENSOR, "复式滚筒洗衣机 运行状态")
+h_run = Hass(states_run, ents_run, areas, devs)
+
+
+def is_running(sensor="standby", stop="off"):
+    states_run[RUN_SENSOR].state = sensor
+    states_run[DUPLEX_STOP].state = stop
+    return init._is_running(h_run, DUPLEX)
+
+
+check("待机 + 启停关 → 没在洗",
+      is_running("standby", "off") is False, is_running("standby", "off"))
+check("关机 / 已结束 → 没在洗",
+      is_running("off", "off") is False and is_running("end", "off") is False,
+      (is_running("off", "off"), is_running("end", "off")))
+check("正在洗 → 在洗", is_running("start", "off") is True, is_running("start", "off"))
+check("暂停中也当在洗（关掉会丢一缸水）",
+      is_running("pause", "off") is True, is_running("pause", "off"))
+check("预约中也当在洗（关掉会取消预约）",
+      is_running("delay", "off") is True, is_running("delay", "off"))
+check("故障也当在洗（说不准就别动）",
+      is_running("fault", "off") is True, is_running("fault", "off"))
+check("读不到运行状态 → 说不准（照旧问）",
+      is_running("unavailable", "off") is None, is_running("unavailable", "off"))
+check("两个旁证有一个说在洗就算在洗",
+      is_running("standby", "on") is True, is_running("standby", "on"))
+
+# 没有「运行状态」sensor 的设备：只看启停
+states[WASH_DRY_STOP].state = "off"
+try:
+    check("没有运行状态 sensor → 启停关就不算在洗",
+          init._is_running(h_run, WASH_DRY) is False, init._is_running(h_run, WASH_DRY))
+    states[WASH_DRY_STOP].state = "on"
+    check("没有运行状态 sensor → 启停开就算在洗",
+          init._is_running(h_run, WASH_DRY) is True, init._is_running(h_run, WASH_DRY))
+finally:
+    states[WASH_DRY_STOP].state = "off"
+check("读不到启停 → 说不准", init._is_running(h_run, "switch.bu_cun_zai") is None,
+      init._is_running(h_run, "switch.bu_cun_zai"))
 
 print("\n== 配置保存：提交即落库 ==")
 
@@ -765,6 +822,13 @@ h, tr = asyncio.run(run_trace("启动洗干", "客厅音箱", {"confirm_entities
 check("回执：待确认时标成 confirm", tr.get("kind") == "confirm", tr)
 check("回执：问的那句带动作词", "确定要启动" in (tr.get("hush") or {}).get("text", ""), tr)
 check("回执：待确认时没有动作", not tr.get("action"), tr)
+
+# 机器没在洗 → 跳过一次确认。回执里得留个痕，日志才能写「没在洗、没再问」
+h, tr = asyncio.run(run_trace("关闭洗干", "客厅音箱", {"confirm_entities": [WASH_DRY]}))
+check("回执：没在洗时标了 idle_off", tr.get("idle_off") is True, tr)
+check("回执：这种关闭算已执行", tr.get("kind") == "done", tr)
+check("回执：没在洗也真发了关闭",
+      (tr.get("action") or {}).get("service") == "switch.turn_off", tr)
 
 # 回查：桩不模拟状态变化，所以结果应当是「没响应」—— 正是要显示给用户的那种
 h, tr = asyncio.run(run_trace("打开北卧空调", "客厅音箱", delay=0.01))

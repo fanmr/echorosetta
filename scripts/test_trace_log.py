@@ -101,6 +101,18 @@ send({"rid": "t3", "query": "启动洗衣机", "kind": "done",
 got = lines()
 check("确认后动手再写一行", len(got) == 2 and "先开了电源" in got[-1][1], got)
 
+# 机器没在洗 → 集成跳过「确定要关闭吗」。日志得说一句，
+# 否则看到「没问就关了」会以为确认那步坏了
+fresh()
+send({"rid": "t4", "query": "关闭洗衣机", "kind": "done", "idle_off": True,
+      "action": {"ok": True, "name": "洗衣机", "verb": "off",
+                 "service": "switch.turn_off"},
+      "hush": {"ok": True, "text": "好的 · 关了"}})
+got = lines()
+check("没在洗关闭：说明「没再问」", bool(got) and "没在洗、没再问" in got[0][1], got)
+check("没在洗关闭：动作和补话照记",
+      bool(got) and all(s in got[0][1] for s in ("关闭", "switch.turn_off")), got)
+
 print("\n== 5. 不记的没接管 ==")
 fresh()
 send({"rid": "t4", "query": "今天天气怎么样", "why": "no_device"})

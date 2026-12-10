@@ -35,6 +35,12 @@ CONFIRM_TTL = 60      # 秒：这么久还没答，就当没这回事
 # 被拦下来问「确定要启动吗」，用户答完机器真开始洗了。
 CONFIRM_VERBS = (control.VERB_START, control.VERB_OFF)
 
+# 「关闭」时用来判断机器到底在不在洗。只有这几个值代表**明确没在洗**：
+# 对待机、已关机、已结束的机器说「关闭」，关掉不会中断任何事，不值得再问一遍。
+# 其余的（暂停 / 预约 / 故障 / 正在洗）一律当「在洗或说不准」，照旧问 ——
+# 关错一缸水比多问一句贵得多。取值来自美的 midea_auto_cloud 的 running_status。
+IDLE_STATES = frozenset({"off", "standby", "end", "idle"})
+
 # 反问「要 A，还是 B」也要记住，等用户答一句名字（「洗干」）再执行。
 # 用户不会答「好的」—— 问的是哪一台，答的自然就是名字。
 CHOICE_TTL = 60       # 秒
@@ -566,7 +572,15 @@ async def _act(hass: HomeAssistant, opts: dict, info: dict, *, query: str, key: 
     # ② 要二次确认的实体（洗衣机启停 / 电源）：先问一句，不动作。
     # 只拦「启动」和「关闭」——「打开」只是通电，跟开灯一样；以前连打开都拦，
     # 问的还是「确定要启动吗」，用户答完机器真开始洗了，跟他说的不是一回事。
-    if _needs_confirm(hass, entity_id, opts) and verb in CONFIRM_VERBS:
+    # 例外：机器明明没在洗（待机 / 已关机 / 已结束）时说「关闭」，关它不会打断
+    # 任何事，再问一句纯属添乱 —— 直接关。判断不了（读不到运行状态）照旧问。
+    ask = _needs_confirm(hass, entity_id, opts) and verb in CONFIRM_VERBS
+    if ask and verb == control.VERB_OFF and _is_running(hass, entity_id) is False:
+        ask = False
+        tr = info.get("_tr")
+        if tr is not None:
+            tr["idle_off"] = True
+    if ask:
         name = control.display_name(hass, entity_id)
         info["pending"] = {"entity_id": entity_id, "ts": time.time(),
                            "speaker": speaker, "notify": notify,
@@ -1342,11 +1356,11 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
         await _speak(hass, speaker, notify, text, info)
 
 
-def _device_switches(hass, entity_id):
-    """同一台设备上的所有 switch（含没加进接管清单的）。
+def _device_entities(hass, entity_id):
+    """同一台设备上的所有实体（任何域，含没加进接管清单的）。
 
-    洗衣机的「电源」「启停」是同一台设备的两个开关，用户往往只把其中一个加进清单。
-    说「启动」要按启停键、按启停前要开电源，都得以设备为单位找，不能只看清单。
+    「电源」「启停」是洗衣机这台设备的两个开关，运行状态是它的一个 sensor ——
+    说「启动」要按启停键、判断「在不在洗」要看运行状态，都得以设备为单位找。
     """
     from homeassistant.helpers import entity_registry as er
 
@@ -1357,16 +1371,76 @@ def _device_switches(hass, entity_id):
         if not did:
             return []
         return [e.entity_id for e in reg.entities.values()
-                if e.device_id == did and e.domain == "switch" and not e.disabled_by]
+                if e.device_id == did and not e.disabled_by]
     except Exception as exc:      # noqa: BLE001 —— 注册表结构变了也别耽误执行
-        _LOGGER.debug("查同设备开关失败: %s", exc)
+        _LOGGER.debug("查同设备实体失败: %s", exc)
         return []
+
+
+def _device_switches(hass, entity_id):
+    """同一台设备上的所有 switch。"""
+    return [e for e in _device_entities(hass, entity_id) if e.startswith("switch.")]
+
+
+def _is_running(hass, entity_id):
+    """这台机器现在在不在洗。返回 True / False / None（None = 判断不了）。
+
+    只看两个旁证，都在同一台设备上：
+      · `运行状态` 这类 sensor（美的 running_status：off/standby/start/pause/…）
+      · `启停` 开关（美的 control_status，运行中为 on）
+
+    两个都说「没在洗」才返回 False；只要有一个说在洗、或者根本读不到，
+    就按「在洗」处理（返回 True / None），调用方照旧问一句 —— 宁可多问，
+    也别把正在洗的衣服默默关掉。
+    """
+    seen_sensor = False
+    by_sensor = None      # 运行状态怎么说：True = 在洗 / False = 没在洗 / None = 读不到
+    by_switch = None      # 启停开关怎么说
+    for ent in _device_entities(hass, entity_id):
+        dom = ent.split(".", 1)[0]
+        if dom not in ("sensor", "switch"):
+            continue
+        name = _raw_name(hass, ent)
+        is_sensor = dom == "sensor" and "运行状态" in name
+        is_switch = dom == "switch" and "启停" in name
+        if not (is_sensor or is_switch):
+            continue
+        if is_sensor:
+            seen_sensor = True
+        state = hass.states.get(ent)
+        val = str(getattr(state, "state", "") or "").strip().lower()
+        if not val or val in ("unknown", "unavailable"):
+            continue
+        if is_sensor:
+            # 读得到、又不是待机/已关/已结束 → 当它在洗（start / pause / delay /
+            # fault 都算），关它可能丢一缸水，得问
+            by_sensor = val not in IDLE_STATES
+        elif val in ("on", "off"):
+            by_switch = val == "on"
+    if seen_sensor:
+        # 有「运行状态」就以它为准。它读不到时回 None（说不准）——
+        # 别拿启停去猜：设备掉线时启停常常还留着旧值，猜错就默默关掉一缸水。
+        if by_sensor is None:
+            return None
+        if by_sensor is False and by_switch is True:
+            return True       # 两个说法打架 → 当在洗，多问一句总没错
+        return by_sensor
+    return by_switch
 
 
 def _raw_name(hass, entity_id):
     """原始实体名。control.display_name 会把「启停」「电源」当尾巴削掉，比不了角色。"""
     state = hass.states.get(entity_id)
-    return str((state.attributes.get("friendly_name") if state else "") or "")
+    name = str((state.attributes.get("friendly_name") if state else "") or "")
+    if name:
+        return name
+    try:      # 状态对象没有名字（刚起来 / 某些集成不给 friendly_name）时退回注册表
+        from homeassistant.helpers import entity_registry as er
+
+        ent = er.async_get(hass).async_get(entity_id)
+        return str(getattr(ent, "original_name", "") or "")
+    except Exception:      # noqa: BLE001
+        return ""
 
 
 def _sibling_power(hass, entity_id, candidates=None):
