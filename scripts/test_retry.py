@@ -297,38 +297,57 @@ p._poll_device(dev)
 check("成功一次就把 fails 清零", p._device_state(dev).get("fails") == 0, p._device_state(dev))
 check("恢复时记一条 info", lines[-1][0] == "info" and "已恢复" in lines[-1][1], lines[-1])
 
-# ---------- 11. code=999：跳过本轮，不重试、不记错、不换 token ----------
+# ---------- 11. code=999：同轮重试躲过去，躲不过就跳过本轮 ----------
 calls = {"n": 0}
 
 
-def flaky(*a, **k):
+def flaky_once(*a, **k):
     calls["n"] += 1
-    raise xiaomi.XiaomiError("拉对话失败（code=999）")
+    if calls["n"] == 1:
+        raise xiaomi.XiaomiError("拉对话失败（code=999）")
+    return []
 
 
 lines.clear()
-xiaomi.conversations = flaky
+xiaomi.conversations = flaky_once
 st = p._device_state(dev)
 st["fails"] = 0
 st["flaky"] = 0
 st["ok"] = None
 p._biz_error = False
 p._flaky_logged = 0
-before = p.state["flaky"]
 res = p._poll_device(dev)
-check("999 只打一次请求，不在同一轮里重试", res == "flaky" and calls["n"] == 1, (res, calls))
-check("抖动不算这台失败", st.get("fails") == 0, st)
+check("999 后立刻重发一次就拿到（约 13% 的请求会撞上，这层重试不能删）",
+      res == "ok" and calls["n"] == 2, (res, calls))
+check("抖动被重试躲过去：不写日志、不算失败、不计数",
+      lines == [] and st.get("fails") == 0 and st.get("flaky") == 0, (lines, st))
 check("抖动不要求换 token", p._biz_error is False, p._biz_error)
-check("抖动记一条 info，不是 warn", [l[0] for l in lines] == ["info"], lines)
-check("抖动单独计数", st.get("flaky") == 1 and p.state["flaky"] == before + 1,
+
+# 连撞三次：这一轮跳过，但也不算失败、不换 token
+calls["n"] = 0
+
+
+def flaky_always(*a, **k):
+    calls["n"] += 1
+    raise xiaomi.XiaomiError("拉对话失败（code=999）")
+
+
+xiaomi.conversations = flaky_always
+before = p.state["flaky"]
+lines.clear()
+res = p._poll_device(dev)
+check("连撞三次才跳过本轮", res == "flaky" and calls["n"] == 3, (res, calls))
+check("跳过也不算这台失败", st.get("fails") == 0, st)
+check("跳过不要求换 token", p._biz_error is False, p._biz_error)
+check("跳过记一条 info，不是 warn", [l[0] for l in lines] == ["info"], lines)
+check("跳过单独计数", st.get("flaky") == 1 and p.state["flaky"] == before + 1,
       (st.get("flaky"), p.state["flaky"], before))
-check("界面别变红", st.get("ok") is None, st.get("ok"))
+check("界面别变红", st.get("ok") is not False, st.get("ok"))
 
 lines.clear()
 p._poll_device(dev)
-p._poll_device(dev)
-check("10 分钟内抖动只记一条日志", lines == [], lines)
-check("但计数照样累加", st.get("flaky") == 3, st.get("flaky"))
+check("10 分钟内只记一条日志", lines == [], lines)
+check("但计数照样累加", st.get("flaky") == 2, st.get("flaky"))
 
 # 非 999 的业务错误：一次就记错，并要求换 token
 calls["n"] = 0

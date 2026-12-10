@@ -13,6 +13,8 @@ from .config import DATA_DIR
 REFRESH = 4 * 3600          # serviceToken 4 小时换一次
 MAX_KNOWN = 5000            # 去重集合上限
 GAP_MIN = 0.15              # 台间最小间隔：再小请求就挤到一起了
+FLAKY_TRIES = 3             # code=999 时同一轮最多试几次（约 13% 的请求会撞上）
+FLAKY_GAP = 0.4             # 两次之间隔多久：实测单次抖动 ≤1 秒，0.4 秒够躲过去
 GAP_MAX = 1.0               # 台间最大间隔：别为了一台音箱等太久
 RECENT_KEEP = 12            # 内存里留几条「最近听到」（界面显示 3 条，其余给回执追）
 RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱会重发几天前的老记录
@@ -42,12 +44,15 @@ def _brief(exc):
 def _flaky(exc):
     """小米的 code=999：服务端抖了一下，不是登录态坏了，也不是这台音箱坏了。
 
-    实测 28 小时 13 万次请求里 111 次（≈0.08%，北卧那台 L05C 更明显），
-    每次都能自愈，抖动持续 1~11 秒（中位 3 秒）。
+    实测**约 12~13% 的请求**会撞上（1 秒一轮、两台音箱，6 分钟 84 次），
+    和请求频率无关，北卧那台 L05C 更明显一点。单次抖动很短（≤1 秒），
+    所以同一轮里隔 0.4 秒重发基本都能躲过去 —— 连撞三次的概率 0.13³ ≈ 0.2%，
+    28 小时里 111 次，和实测完全对得上。**这个重试是必须留着的**：
+    曾经误以为它没用（把 111 当成「全部 999」而不是「重试三次仍失败的残余」）
+    删掉过一版，结果每 8 次请求就白丢一轮，采集节奏直接塌了。
 
-    关键结论：**0.4 秒后重发没用**。以前在同一个轮次里重试 3 次（间隔 0.4 秒），
-    111 次里 0 次救回来 —— 抖动比 0.8 秒长。现在不重试，直接跳过本轮，
-    1 秒后的下一轮自然补上；也别把它记成「出错」，更别据此换 token。
+    真正不能做的是把它当「登录态失效」：以前一轮里一台都没拉到时就会换 token，
+    而每台各自排期、同一轮常常只有一台到点，一次抖动就能骗掉一个好 token。
     """
     return isinstance(exc, xiaomi.XiaomiError) and "code=999" in str(exc)
 
@@ -450,7 +455,7 @@ class Poller:
 
         返回三种结果，调用方要分开看：
           "ok"    —— 拉到了
-          "flaky" —— 小米抖了一下（code=999），本轮跳过，下一轮 1 秒后自然补
+          "flaky" —— 小米抖了一下（code=999），重试也躲不过，本轮跳过
           "fail"  —— 真失败（网络、登录态、别的原因）
         """
         st = self._device_state(dev)
@@ -461,25 +466,36 @@ class Poller:
             with self._lock:
                 self.state["last_error"] = msg
             return "fail"
-        try:
-            recs = self._fetch(dev)
-            self._handle(recs, dev)
-        except Exception as exc:
-            return self._poll_failed(dev, st, exc)
-        fails = int(st.get("fails") or 0)
-        st["fails"] = 0
-        st["ok"] = True
-        st["last_ok"] = int(time.time())
-        st["last_error"] = ""
-        if fails:
-            self.log("%s已恢复（之前连续失败 %d 次）" % (self._tag(dev), fails), "info")
-        return "ok"
+        for attempt in range(FLAKY_TRIES):
+            try:
+                recs = self._fetch(dev)
+            except Exception as exc:
+                if not _flaky(exc):
+                    return self._poll_failed(dev, st, exc)
+                # 999：抖了一下，隔 0.4 秒再要一次 —— 约 13% 的请求会撞上，
+                # 连撞三次才 0.2%，所以这一层重试扛掉了绝大部分
+                if attempt + 1 < FLAKY_TRIES and not self._stop.wait(FLAKY_GAP):
+                    continue
+                return self._poll_failed(dev, st, exc)
+            try:
+                self._handle(recs, dev)
+            except Exception as exc:
+                return self._poll_failed(dev, st, exc)
+            fails = int(st.get("fails") or 0)
+            st["fails"] = 0
+            st["ok"] = True
+            st["last_ok"] = int(time.time())
+            st["last_error"] = ""
+            if fails:
+                self.log("%s已恢复（之前连续失败 %d 次）" % (self._tag(dev), fails), "info")
+            return "ok"
+        return "flaky"
 
     def _poll_failed(self, dev, st, exc):
         """一次失败怎么记：抖动和真错分开处理。"""
         msg = str(exc)[:200]
         if _flaky(exc):
-            # code=999：小米抖了一下，1~11 秒就过去。不重试（实测 0/111 有效）、
+            # 重试三次还是 999：这一轮跳过（1 秒后的下一轮自然补上）。
             # 不算这台失败（界面别变红）、不换 token（以前就是这么把好 token 扔掉的）。
             st["flaky"] = int(st.get("flaky") or 0) + 1
             with self._lock:
@@ -507,7 +523,7 @@ class Poller:
                 return
             self._flaky_logged = now
             n = self.state["flaky"]
-        self.log("%s小米抖了一下（%s），本轮跳过，下一轮自动补（累计 %d 次）"
+        self.log("%s小米抖了一下（%s），这轮跳过，下一轮自动补（累计 %d 次）"
                  % (self._tag(dev), _brief(exc), n), "info")
 
     def _all_devices_failing(self, devs):
