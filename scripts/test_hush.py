@@ -92,11 +92,21 @@ class State:
 
 
 class Svc:
-    def __init__(self):
+    def __init__(self, states=None):
         self.calls = []
+        self.states = states if states is not None else {}
 
     async def async_call(self, domain, service, data, blocking=True):
         self.calls.append((domain + "." + service, dict(data)))
+        # volume_set 要真的改掉状态：真实设备是云端往返，这里立即生效。
+        # 不这么做 `_await_quiet` 会等到超时（测的是逻辑，不是云端延迟）。
+        if domain == "media_player" and service == "volume_set":
+            eids = data.get("entity_id")
+            eids = [eids] if isinstance(eids, str) else (eids or [])
+            for eid in eids:
+                st = self.states.get(eid)
+                if st is not None:
+                    st.attributes["volume_level"] = float(data.get("volume_level") or 0)
         return None
 
 
@@ -116,7 +126,7 @@ class Loop:
 class Hass:
     def __init__(self, states, loop=None):
         self.states = types.SimpleNamespace(get=lambda e: states.get(e))
-        self.services = Svc()
+        self.services = Svc(states)
         self.data = {}
         self.loop = loop
         self._store_data = {}
@@ -127,8 +137,9 @@ class Hass:
 
 
 def new_hass(vol=0.3, loop=None):
-    return Hass({SPK: State(SPK, "客厅音箱 音箱", vol),
-                 SPK_NB: State(SPK_NB, "北卧音箱 音箱", vol)}, loop)
+    states = {SPK: State(SPK, "客厅音箱 音箱", vol),
+              SPK_NB: State(SPK_NB, "北卧音箱 音箱", vol)}
+    return Hass(states, loop)
 
 
 ok, bad = [], []
@@ -207,8 +218,40 @@ async def t_duck():
     check("本来就是 0 → 不当成压过", await init._duck(h3, SPK) is False)
     check("不会把 0 记成原音量", h3._store_data.get(init.DUCK_STORE_KEY) is None, h3._store_data)
 
+    # 上一轮的压还没还、新一轮又来：必须仍算压住。以前这里直接返回 False，
+    # 调用方就当「没压住」跳过遮罩直接开口，而上轮的定时器一到点就把音量还了
+    # —— 这一轮等于完全没遮。
+    h4 = new_hass(0.3)
+    await init._duck(h4, SPK)
+    check("第一轮压住并记住 0.3", init._ducked.get(SPK) == 0.3, init._ducked)
+    check("音量已经是 0 → 仍算压住", await init._duck(h4, SPK) is True)
+    check("原值不被覆盖成 0", init._ducked.get(SPK) == 0.3, init._ducked)
+    await init._unduck(h4, SPK)
+    check("还回去仍是 0.3",
+          h4.services.calls[-1] == ("media_player.volume_set",
+                                    {"entity_id": SPK, "volume_level": 0.3}),
+          h4.services.calls)
+
 
 asyncio.run(t_duck())
+
+print("\n等音量真的静下来再计时")
+
+
+async def t_quiet():
+    h = new_hass(0.3)     # 状态一直是 0.3：模拟云端还没执行
+    t0 = time.time()
+    got = await init._await_quiet(h, SPK, timeout=0.3)
+    check("等不到就返回 False，不无限等",
+          got is False and time.time() - t0 < 1.0, (got, time.time() - t0))
+    h2 = new_hass(0.0)
+    check("本来已经静音 → 立刻 True", await init._await_quiet(h2, SPK) is True)
+    h3 = new_hass(None)
+    check("拿不到音量属性 → 不等、返回 False",
+          await init._await_quiet(h3, SPK) is False)
+
+
+asyncio.run(t_quiet())
 
 print("\n重启兜底：音量还压在 0")
 

@@ -84,6 +84,9 @@ SPEECH_SEC_PER_CHAR = 0.22    # 小爱说话的语速估算（秒/字）
 # 实测 1~7 秒不等（19:13 那次 7 秒）。超过这个数就当它早念完了：
 # 再压也盖不着已经过去的声，只会白等。
 LATE_GIVE_UP = 12.0
+# `volume_set(0)` 是云端命令，实测 2 秒后才在状态里看到 0。计时必须从
+# 「真静下来」起算，最多等这么久。
+QUIET_WAIT = 2.5
 # 「好的」和结果那半句之间至少隔这么久。
 # 设备秒回时回查 0 毫秒就命中，两句会挤在一起 ——「好的」说了一半就被「开了」
 # 截断，听起来像「好…开了」。0.8 秒实测还是被听成一句「好的，关了」，拉到 1.5 秒。
@@ -1050,10 +1053,14 @@ async def _duck(hass, speaker):
     """把音量压到 0。返回 True 表示压住了；拿不到当前音量就返回 False。"""
     state = hass.states.get(speaker)
     vol = (state.attributes or {}).get("volume_level") if state is not None else None
-    if not isinstance(vol, (int, float)) or float(vol) <= 0.01:
-        # 没有音量属性（老固件 / 非 media_player），或者本来就是静音：
-        # 退回「只暂停」，别把音量记成 0 又去恢复成 0
+    if not isinstance(vol, (int, float)):
+        # 没有音量属性（老固件 / 非 media_player）：退回「只暂停」
         return False
+    if float(vol) <= 0.01:
+        # 已经是 0：上一轮压的还没还回来 → 仍然算压住（别报「没压」，那会让调用方
+        # 跳过遮罩、直接开口）；原值也不该被覆盖成 0，_ducked 里那份留着。
+        # 不是我们压的（用户自己静音）就只能算没压。
+        return speaker in _ducked
     _ducked[speaker] = float(vol)
     await _duck_save(hass)
     try:
@@ -1066,6 +1073,28 @@ async def _duck(hass, speaker):
         _LOGGER.debug("压低音量失败（%s）: %s", speaker, exc)
         return False
     return True
+
+
+async def _await_quiet(hass, speaker, timeout=QUIET_WAIT):
+    """等音量**真的**归零，再往下走。
+
+    `volume_set` 是云端命令：调用返回 ≠ 设备已经静音。实测 19:31 那轮 19:31:05
+    才在状态里看到 0，而 19:31:08 就把音量还了 —— 也就是说算着 5.4 秒的遮罩，
+    实际只盖了 3.2 秒，小爱那句 22 个字的废话尾巴正好露在音量恢复之后。
+    计时必须从「真静下来」起算，否则每轮都白丢一次云端往返。
+    """
+    st = hass.states.get(speaker)
+    vol = (st.attributes or {}).get("volume_level") if st is not None else None
+    if not isinstance(vol, (int, float)):
+        return False          # 拿不到状态就别等（测试桩、非 media_player）
+    end = time.time() + timeout
+    while float(vol) > 0.01 and time.time() < end:
+        await asyncio.sleep(0.1)
+        st = hass.states.get(speaker)
+        vol = (st.attributes or {}).get("volume_level") if st is not None else None
+        if not isinstance(vol, (int, float)):
+            return False
+    return float(vol) <= 0.01
 
 
 async def _unduck(hass, speaker):
@@ -1190,6 +1219,9 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
     ducked = mode == HUSH_DUCK and results[0] is True   # 异常对象也是真值，必须比 is True
 
     if ducked:
+        # 等它真的静下来再开始计时 —— volume_set 是云端往返，调用返回时设备
+        # 可能还没静音。不等的话 sleep(mask) 实际少盖一个往返（实测 2 秒）。
+        await _await_quiet(hass, speaker)
         # 兜底定时器必须比「压多久」更晚：不然压到一半自己把音量还了，
         # 小爱接着响，我们的话还没出口
         delay = float(hold) if hold is not None else max(
