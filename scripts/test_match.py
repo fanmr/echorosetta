@@ -626,15 +626,21 @@ print("\n== 「关闭」时机器到底在不在洗 ==")
 
 # 单独一套夹具：给复式洗衣机配一个「运行状态」sensor（NAS 上真有这个实体，
 # 美的 running_status：off/standby/start/pause/end/fault/delay）
+# 复式机有两个筒（下筒洗衣 db、上筒烘干 dc），各有一个运行状态
 RUN_SENSOR = "sensor.fu_shi_gun_tong_xi_yi_ji_yun_xing_zhuang_tai"
-ents_run = ents + [Entry(RUN_SENSOR, "运行状态", "a-bath", "d-duplex")]
+DRY_SENSOR = "sensor.fu_shi_gun_tong_xi_yi_ji_hong_gan_tong_yun_xing_zhuang_tai"
+ents_run = ents + [Entry(RUN_SENSOR, "运行状态", "a-bath", "d-duplex"),
+                   Entry(DRY_SENSOR, "烘干筒运行状态", "a-bath", "d-duplex")]
 states_run = dict(states)
 states_run[RUN_SENSOR] = State(RUN_SENSOR, "复式滚筒洗衣机 运行状态")
+states_run[DRY_SENSOR] = State(DRY_SENSOR, "复式滚筒洗衣机 烘干筒运行状态")
 h_run = Hass(states_run, ents_run, areas, devs)
 
 
-def is_running(sensor="standby", stop="off"):
+def is_running(sensor="standby", stop="off", dry=None):
+    """两个筒默认同一个状态，测双筒时再单独给 dry。"""
     states_run[RUN_SENSOR].state = sensor
+    states_run[DRY_SENSOR].state = sensor if dry is None else dry
     states_run[DUPLEX_STOP].state = stop
     return init._is_running(h_run, DUPLEX)
 
@@ -655,6 +661,15 @@ check("读不到运行状态 → 说不准（照旧问）",
       is_running("unavailable", "off") is None, is_running("unavailable", "off"))
 check("两个旁证有一个说在洗就算在洗",
       is_running("standby", "on") is True, is_running("standby", "on"))
+check("双筒：一个筒在洗就算在洗",
+      is_running("standby", "off", dry="start") is True,
+      is_running("standby", "off", dry="start"))
+check("双筒：一个读不到、一个待机 → 说不准",
+      is_running("standby", "off", dry="unavailable") is None,
+      is_running("standby", "off", dry="unavailable"))
+check("双筒：两个都待机 → 没在洗",
+      is_running("standby", "off", dry="standby") is False,
+      is_running("standby", "off", dry="standby"))
 
 # 没有「运行状态」sensor 的设备：只看启停
 states[WASH_DRY_STOP].state = "off"

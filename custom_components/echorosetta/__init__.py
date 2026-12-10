@@ -1389,13 +1389,13 @@ def _is_running(hass, entity_id):
       · `运行状态` 这类 sensor（美的 running_status：off/standby/start/pause/…）
       · `启停` 开关（美的 control_status，运行中为 on）
 
-    两个都说「没在洗」才返回 False；只要有一个说在洗、或者根本读不到，
-    就按「在洗」处理（返回 True / None），调用方照旧问一句 —— 宁可多问，
-    也别把正在洗的衣服默默关掉。
+    只有**明确**是待机 / 已关机 / 已结束时才返回 False（表示可以免掉那次确认）；
+    正在洗、暂停、预约、故障、读不到，一律 True / None，调用方照旧问一句 ——
+    宁可多问，也别把正在洗的衣服默默关掉。
     """
     seen_sensor = False
-    by_sensor = None      # 运行状态怎么说：True = 在洗 / False = 没在洗 / None = 读不到
-    by_switch = None      # 启停开关怎么说
+    verdicts = []         # 每个「运行状态」sensor 的说法：True/False/None（读不到）
+    switch_on = None      # 启停开关怎么说
     for ent in _device_entities(hass, entity_id):
         dom = ent.split(".", 1)[0]
         if dom not in ("sensor", "switch"):
@@ -1405,27 +1405,31 @@ def _is_running(hass, entity_id):
         is_switch = dom == "switch" and "启停" in name
         if not (is_sensor or is_switch):
             continue
-        if is_sensor:
-            seen_sensor = True
         state = hass.states.get(ent)
         val = str(getattr(state, "state", "") or "").strip().lower()
         if not val or val in ("unknown", "unavailable"):
+            if is_sensor:
+                seen_sensor = True
+                verdicts.append(None)
             continue
         if is_sensor:
+            seen_sensor = True
             # 读得到、又不是待机/已关/已结束 → 当它在洗（start / pause / delay /
             # fault 都算），关它可能丢一缸水，得问
-            by_sensor = val not in IDLE_STATES
+            verdicts.append(val not in IDLE_STATES)
         elif val in ("on", "off"):
-            by_switch = val == "on"
+            switch_on = val == "on"
     if seen_sensor:
         # 有「运行状态」就以它为准。它读不到时回 None（说不准）——
         # 别拿启停去猜：设备掉线时启停常常还留着旧值，猜错就默默关掉一缸水。
-        if by_sensor is None:
+        if any(v is True for v in verdicts):
+            return True       # 双筒机器：只要有一个筒在洗就算在洗
+        if any(v is None for v in verdicts):
             return None
-        if by_sensor is False and by_switch is True:
+        if switch_on:
             return True       # 两个说法打架 → 当在洗，多问一句总没错
-        return by_sensor
-    return by_switch
+        return False
+    return switch_on
 
 
 def _raw_name(hass, entity_id):
