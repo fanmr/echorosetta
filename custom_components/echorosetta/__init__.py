@@ -55,6 +55,10 @@ TRACE_TIMEOUT = 2.0
 TRACE_RETRY = 300     # 所有地址都试不通时，这么多秒内不再试（下条指令不会又等超时）
 DEDUPE_WINDOW = 8     # 同一句在这么多秒内重复到达，只处理一次
 RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
+# 补推来的记录用更长的窗口。采集器推送失败会退避重试（最长 3 分钟），而失败
+# 有一种是「HA 其实收到了、只是回包超时」—— 那种隔几分钟才重来，60 秒的窗口
+# 认不出来，会把同一个「打开灯」再执行一遍。
+RID_TTL_RETRY = 600
 
 # 「闪避」档：把音量压到 0，遮住「打断生效前的那一小段」，补话前再恢复。
 # 原音量必须落盘 —— 进程崩了或者 HA 重启时音量还停在 0，那台音箱就哑了
@@ -316,7 +320,8 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
         info["heard"] = heard
 
     seen = info.get("seen_rids") or {}
-    if seen_key and seen_key in seen and now - seen[seen_key] <= RID_TTL:
+    rid_ttl = RID_TTL_RETRY if payload.get("_retry") else RID_TTL
+    if seen_key and seen_key in seen and now - seen[seen_key] <= rid_ttl:
         _why(info, "duplicate_rid")
         hass.bus.async_fire("echorosetta_skipped", {
             "query": query, "reason": "duplicate_rid"})
@@ -328,8 +333,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
     info["last_query"] = (query, now)      # 保留：调试与老数据兼容用
     if seen_key:
         seen[seen_key] = now
-        if len(seen) > 50:      # 顺手清掉过期的，避免无限增长
-            seen = {k: v for k, v in seen.items() if now - v <= RID_TTL}
+        # 阈值放宽到 200：要留住补推窗口（10 分钟）内的记录，否则重推认不出来
+        if len(seen) > 200:
+            seen = {k: v for k, v in seen.items() if now - v <= RID_TTL_RETRY}
         info["seen_rids"] = seen
 
     speaker = _pick_entity(hass, entity_list(opts, CONF_SPEAKERS, CONF_SPEAKER), device_name)

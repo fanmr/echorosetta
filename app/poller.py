@@ -19,6 +19,10 @@ RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱�
 LOG_KEEP_DAYS = 7           # 日志文件保留几天
 RETRY_LOG_GAP = 600         # 「网络抖了一下」这条最多 10 分钟记一次，别自己刷屏
 FAIL_LOUD = 3               # 连续失败几次才升级成 error
+QUEUE_MAX = 50              # 推送失败待重试的记录上限
+QUEUE_TRIES = 6             # 一条最多重试几次
+QUEUE_TTL = 180             # 超过这么久就别补推了：用户早忘了，突然执行比不执行更吓人
+QUEUE_STEPS = (1, 2, 5, 10, 20, 30)   # 每次失败后等多久再试
 QUIET_AFTER = 600           # 一台音箱这么久没听到话就算「安静」（10 分钟）
 SLOW_INTERVAL = 1.0         # 安静时也不放慢（原来放到 6 秒，实测有害）。
                             # 放慢惩罚的恰恰是「久不说话后的第一句」——那一次最需要快：
@@ -49,6 +53,7 @@ class Poller:
         self.cfg = cfg
         self._stop = threading.Event()
         self._thread = None
+        self._queue_thread = None
         self._lock = threading.RLock()
         self._log_lock = threading.Lock()   # 日志文件也要串行：HA 回执是另一个线程写的
         self.logs = collections.deque(maxlen=400)
@@ -67,15 +72,21 @@ class Poller:
             "recent": [],
             # webhook 推送失败单独记：音箱在正常采集，只是下游没收到
             "last_push_error": "",
+            # 推送失败待重试：HA 重启、网络抖一下都只几十秒，扔了就永久丢了
+            "queue": 0,
+            "queue_dropped": 0,     # 累计丢弃（超时或超次数），界面据此看出有东西没送到
             # 每台音箱单独记状态：一台出错不该让整页都显示「错误」
             "devices": [],
             # 上一轮的实际周期（含请求与轮末等待）：台数多时它会被拉长
             "cycle": 0,
         }
         self._known = set()
+        self._queue = []             # 推送失败待重试：[{item, tries, next_try, first}]
+        self._queue_dropped = 0
         self._restored = {"days": 0, "today": 0, "recent": 0, "logs": 0, "last": ""}
         self._restore_logs()
         self._restore_history()
+        self._restore_queue()
         # 启动时刻：早于这个时间的历史记录只入档、不推送。
         # 全新部署时首轮会拉回十几条历史，若直接推给下游，会把旧口令重放一遍
         # ——「打开洗干一体机」这种是会真的去开设备的。
@@ -256,6 +267,9 @@ class Poller:
             self._thread = threading.Thread(target=self._loop, daemon=True,
                                             name="poller")
             self._thread.start()
+            self._queue_thread = threading.Thread(target=self._queue_loop, daemon=True,
+                                                  name="poller-retry")
+            self._queue_thread.start()
             return True
 
     def stop(self):
@@ -624,6 +638,149 @@ class Poller:
         except Exception as exc:
             self.log("写文件失败：%s" % exc, "error")
 
+    # ---------------- 推送重试队列 ----------------
+    def _queue_path(self):
+        return os.path.join(DATA_DIR, "queue.json")
+
+    def _restore_queue(self):
+        """重启后把没推出去的记录捡回来。
+
+        升级、容器重建都会重启采集器，而重启往往和 HA 重启挨着 —— 那正是
+        推送最容易失败的时候。不落盘的话，这段时间的口令就永久丢了。
+        """
+        try:
+            with open(self._queue_path(), encoding="utf-8") as f:
+                rows = json.load(f)
+        except Exception:
+            return
+        if not isinstance(rows, list):
+            return
+        now = time.time()
+        alive = []
+        for r in rows:
+            if not isinstance(r, dict) or not isinstance(r.get("item"), dict):
+                continue
+            # 盘上的东西可能是几小时前存的（采集器停了很久），按 TTL 再筛一遍
+            if now - float(r.get("first") or now) > QUEUE_TTL:
+                continue
+            alive.append({"item": r["item"], "tries": int(r.get("tries") or 0),
+                          "next_try": now, "first": float(r.get("first") or now)})
+        self._queue = alive[:QUEUE_MAX]
+        self.state["queue"] = len(self._queue)
+        if alive:
+            self.log("补回待重推记录 %d 条（上次没送到）" % len(alive), "warn")
+
+    def _queue_save(self):
+        try:
+            with self._lock:
+                rows = list(self._queue)
+            path = self._queue_path()
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(rows, f, ensure_ascii=False)
+            os.replace(tmp, path)          # 原子替换：写一半断电不会留下坏文件
+        except Exception as exc:
+            self.log("存重试队列失败：%s" % exc, "error")
+
+    def _queue_add(self, item):
+        """推送失败先存着，别扔。HA 重启、网络抖一下都只几十秒。"""
+        now = time.time()
+        born = self._epoch(item)
+        if born and now - born > QUEUE_TTL:
+            # 记录本身就是旧的（比如 HA 挂了好几分钟才恢复）：补推等于突然
+            # 执行一句几分钟前的「打开灯」，比不执行更吓人
+            with self._lock:
+                self._queue_dropped += 1
+                self.state["queue_dropped"] = self._queue_dropped
+            return
+        rid = item.get("rid")
+        with self._lock:
+            if rid and any(q["item"].get("rid") == rid for q in self._queue):
+                return                      # 已经排着了，别重复入队
+            if len(self._queue) >= QUEUE_MAX:
+                self._queue.pop(0)          # 丢最老的：新的更可能还有意义
+                self._queue_dropped += 1
+            self._queue.append({"item": item, "tries": 0,
+                                "next_try": now + QUEUE_STEPS[0], "first": now})
+            self.state["queue"] = len(self._queue)
+            self.state["queue_dropped"] = self._queue_dropped
+        self._queue_save()
+
+    def _queue_drain(self):
+        """按顺序把队列往前推。队头没推成功，后面的不许插队。
+
+        顺序不能乱：「打开灯」失败了、「关闭灯」成功了，重试时反过来就成
+        「关了又开」。所以宁可让后面等，也不跳着推。
+
+        发请求不持锁：一次最多卡 8 秒（timeout），持锁会把采集线程堵在后面，
+        而采集一停，用户说的话就漏了。
+        """
+        wh = self.cfg.get("sinks", "webhook", default={}) or {}
+        if not wh.get("enabled") or not wh.get("url"):
+            return
+        while True:
+            with self._lock:
+                if not self._queue:
+                    return
+                now = time.time()
+                # 先清过期的：队头过期了也得清，否则它永远卡住后面
+                alive = [q for q in self._queue if now - q["first"] <= QUEUE_TTL]
+                if len(alive) != len(self._queue):
+                    self._queue_dropped += len(self._queue) - len(alive)
+                    self._queue[:] = alive
+                    self.state["queue"] = len(self._queue)
+                    self.state["queue_dropped"] = self._queue_dropped
+                    self._queue_save()
+                    if not self._queue:
+                        return
+                q = self._queue[0]
+                if now < q["next_try"]:
+                    return                  # 还没到点
+                item, tries = q["item"], q["tries"]
+
+            err = None
+            try:
+                self.push(item, wh, retry=tries + 1)
+            except Exception as exc:        # noqa: BLE001
+                err = exc
+
+            with self._lock:
+                if self._queue and self._queue[0] is q:
+                    if err is None:
+                        self._queue.pop(0)
+                    else:
+                        q["tries"] += 1
+                        if q["tries"] >= QUEUE_TRIES:
+                            self._queue.pop(0)
+                            self._queue_dropped += 1
+                self.state["queue"] = len(self._queue)
+                self.state["queue_dropped"] = self._queue_dropped
+            self._queue_save()
+
+            if err is None:
+                self.log("补推成功：%s（第 %d 次）" % (item.get("query"), tries + 1))
+                continue                    # 接着推下一条
+            if q["tries"] >= QUEUE_TRIES:
+                self.log("补推放弃：%s（试了 %d 次，%s）"
+                         % (item.get("query"), q["tries"], _brief(err)), "error")
+                continue
+            with self._lock:
+                q["next_try"] = time.time() + QUEUE_STEPS[min(q["tries"], len(QUEUE_STEPS) - 1)]
+            return                          # 失败就停一轮，别一条条猛打
+
+    def _queue_loop(self):
+        """专门的重推线程。
+
+        为什么不放在采集循环里：一次推送最多卡 8 秒，那 8 秒里采集是停的，
+        用户说的下一句就漏了。重试慢一点没人管，采集不能停。
+        """
+        while not self._stop.is_set():
+            try:
+                self._queue_drain()
+            except Exception as exc:        # noqa: BLE001
+                self.log("重试队列出错：%s" % exc, "error")
+            self._stop.wait(1.0)
+
     def _push(self, item):
         wh = self.cfg.get("sinks", "webhook", default={}) or {}
         if not wh.get("enabled") or not wh.get("url"):
@@ -642,9 +799,17 @@ class Poller:
                 self._push_err_at = now
             if not quiet:
                 self.log("webhook 推送失败：%s" % msg, "error")
+            # 存起来等重试。HA 重启要 40~60 秒，网络抖一下更短 —— 这点时间
+            # 足够补上，而「打开灯」这种扔了就真的没执行
+            self._queue_add(item)
 
-    def push(self, item, wh=None):
-        """推送一条到 webhook。抛异常给调用方（测试推送要用）。"""
+    def push(self, item, wh=None, retry=0):
+        """推送一条到 webhook。抛异常给调用方（测试推送要用）。
+
+        retry > 0 表示这是补推，带个 `_retry` 让 HA 那边知道：
+        同一条记录可能是「上次其实收到了、只是回包超时」，HA 要按 rid 认出来，
+        否则重推一遍会再执行一次设备动作。
+        """
         wh = wh or (self.cfg.get("sinks", "webhook", default={}) or {})
         url = wh.get("url")
         if not url:
@@ -653,6 +818,8 @@ class Poller:
         # 只加在请求体里，落盘的 records 还是原样的记录。
         body = dict(item)
         body["_collector"] = net.collector_meta(url)
+        if retry:
+            body["_retry"] = retry
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
@@ -669,6 +836,9 @@ class Poller:
             # 免得采集线程 append 的时候正好在遍历
             s["devices"] = [dict(r) for r in self.state["devices"]]
             s["recent"] = [dict(r) for r in self.state["recent"][-RECENT_KEEP:]]
+            # 队列里最老的那条等了多久：等太久说明下游一直没起来，界面要能看出来
+            s["queue_oldest"] = (int(time.time() - min(q["first"] for q in self._queue))
+                                 if self._queue else 0)
         s["alive"] = self.alive
         # 已经叫停但线程还没退（可能正卡在 sleep 里）——前端据此把按钮先切过去
         s["stopping"] = self._stop.is_set() and self.alive

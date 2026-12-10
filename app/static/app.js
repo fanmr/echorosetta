@@ -123,13 +123,19 @@ async function refreshStatus() {
   const quietN = devs.filter((d) => d.quiet).length;
   if (quietN) pace.push(quietN + ' 台节奏放慢到 ' + (p.slow_interval || 1) + ' 秒');
   if (p.cycle) pace.push('实际一轮 ' + p.cycle + ' 秒');
+  // 推送失败还没补上的：多半是 HA 在重启，队列会自己退避重试
+  if (p.queue) {
+    pace.push(p.queue + ' 条待补推'
+      + (p.queue_oldest ? '（最久 ' + p.queue_oldest + ' 秒）' : ''));
+  }
   text('st-pace', pace.join(' · ') || '—');
   text('st-lastok', p.last_ok ? new Date(p.last_ok * 1000).toLocaleTimeString() : '—');
 
   // 单台出错时把音箱名带上，否则「出错：…」看不出是哪个房间
   const bad = devs.filter((d) => d.last_error);
   const err = bad.length ? ((bad[0].name || bad[0].miot_did) + '：' + bad[0].last_error)
-    : (p.last_error || p.last_push_error || '');
+    : (p.last_error || p.last_push_error
+      || (p.queue_dropped ? '有 ' + p.queue_dropped + ' 条推送没送到，已放弃' : ''));
   $('st-err-row').hidden = !err;
   text('st-err', err);
 
