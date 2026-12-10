@@ -99,7 +99,7 @@ calls = []
 
 def fake_poll(dev):
     calls.append(time.time())
-    return True
+    return "ok"
 
 
 pp._poll_device = fake_poll

@@ -40,10 +40,14 @@ def _brief(exc):
 
 
 def _flaky(exc):
-    """小米的 code=999：同一台设备、同一个 token，重发一次就好。
+    """小米的 code=999：服务端抖了一下，不是登录态坏了，也不是这台音箱坏了。
 
-    实测 6~8% 的请求会撞上（北卧那台 L05C 更明显），和请求频率无关，
-    也不是登录态的问题 —— 这种只算抖动，重发即可，别记成「出错」。
+    实测 28 小时 13 万次请求里 111 次（≈0.08%，北卧那台 L05C 更明显），
+    每次都能自愈，抖动持续 1~11 秒（中位 3 秒）。
+
+    关键结论：**0.4 秒后重发没用**。以前在同一个轮次里重试 3 次（间隔 0.4 秒），
+    111 次里 0 次救回来 —— 抖动比 0.8 秒长。现在不重试，直接跳过本轮，
+    1 秒后的下一轮自然补上；也别把它记成「出错」，更别据此换 token。
     """
     return isinstance(exc, xiaomi.XiaomiError) and "code=999" in str(exc)
 
@@ -75,6 +79,8 @@ class Poller:
             # 推送失败待重试：HA 重启、网络抖一下都只几十秒，扔了就永久丢了
             "queue": 0,
             "queue_dropped": 0,     # 累计丢弃（超时或超次数），界面据此看出有东西没送到
+            # 小米 code=999 抖动次数（本次运行累计）：不写日志也要有个数，方便看频率
+            "flaky": 0,
             # 每台音箱单独记状态：一台出错不该让整页都显示「错误」
             "devices": [],
             # 上一轮的实际周期（含请求与轮末等待）：台数多时它会被拉长
@@ -94,6 +100,7 @@ class Poller:
         self._logged_in_warned = False
         self._bad_warned = set()
         self._retry_logged = 0.0     # 上次记「网络抖了一下」的时间
+        self._flaky_logged = 0.0     # 上次记「小米抖了一下」的时间（同样限流，别刷屏）
         self._biz_error = False      # 本轮失败里有没有业务错误（决定要不要换 token）
         self._round_device_failed = False
         self._fail_streak = 0        # 连续多少轮一台都没成功
@@ -390,7 +397,7 @@ class Poller:
                    "name": (dev or {}).get("name") or did,
                    "hardware": (dev or {}).get("hardware") or "",
                    "ok": None, "last_ok": 0, "last_error": "", "records": 0,
-                   "fails": 0,
+                   "fails": 0, "flaky": 0,
                    # 排期用：刚启动时给满一个 QUIET_AFTER 的宽限期，
                    # 别一上来就把还没听到过话的音箱判成「安静」
                    "last_heard": time.time(), "next_due": 0.0,
@@ -439,7 +446,13 @@ class Poller:
             on_retry=lambda exc, n, delay: self._retry_note(exc, n, dev))
 
     def _poll_device(self, dev):
-        """拉一台音箱的记录。单台失败只记在自己头上，不影响别的音箱。"""
+        """拉一台音箱的记录。
+
+        返回三种结果，调用方要分开看：
+          "ok"    —— 拉到了
+          "flaky" —— 小米抖了一下（code=999），本轮跳过，下一轮 1 秒后自然补
+          "fail"  —— 真失败（网络、登录态、别的原因）
+        """
         st = self._device_state(dev)
         if not (dev.get("mina_id") and dev.get("hardware")):
             msg = "在设备列表里没找到这台音箱，请到「音箱」页重新选择"
@@ -447,40 +460,12 @@ class Poller:
             st["last_error"] = msg
             with self._lock:
                 self.state["last_error"] = msg
-            return False
-        # 小米偶尔回一个 code=999（同一台设备、同一个 token，紧接着再要一次就好，
-        # 实测 6~8% 的请求会撞上，和请求频率无关）。这种不该记成「出错」：
-        # 隔 0.4 秒再要一次，连撞三次才当真的有问题
-        recs, err = None, None
-        for attempt in (0, 1, 2):
-            try:
-                recs = self._fetch(dev)
-                err = None
-                break
-            except Exception as exc:
-                err = exc
-                if attempt >= 2 or not _flaky(exc):
-                    break
-                if self._stop.wait(0.4):
-                    break
-        if err is None:
-            try:
-                self._handle(recs, dev)
-            except Exception as exc:
-                err = exc
-        if err is not None:
-            msg = str(err)[:200]
-            fails = int(st.get("fails") or 0) + 1
-            st["fails"] = fails
-            st["ok"] = False
-            st["last_error"] = msg
-            with self._lock:
-                self.state["last_error"] = msg
-            self._round_device_failed = True
-            if isinstance(err, xiaomi.XiaomiError):
-                self._biz_error = True
-            self._error(msg, dev, fails)
-            return False
+            return "fail"
+        try:
+            recs = self._fetch(dev)
+            self._handle(recs, dev)
+        except Exception as exc:
+            return self._poll_failed(dev, st, exc)
         fails = int(st.get("fails") or 0)
         st["fails"] = 0
         st["ok"] = True
@@ -488,7 +473,52 @@ class Poller:
         st["last_error"] = ""
         if fails:
             self.log("%s已恢复（之前连续失败 %d 次）" % (self._tag(dev), fails), "info")
-        return True
+        return "ok"
+
+    def _poll_failed(self, dev, st, exc):
+        """一次失败怎么记：抖动和真错分开处理。"""
+        msg = str(exc)[:200]
+        if _flaky(exc):
+            # code=999：小米抖了一下，1~11 秒就过去。不重试（实测 0/111 有效）、
+            # 不算这台失败（界面别变红）、不换 token（以前就是这么把好 token 扔掉的）。
+            st["flaky"] = int(st.get("flaky") or 0) + 1
+            with self._lock:
+                self.state["flaky"] += 1
+            self._flaky_note(dev, exc)
+            return "flaky"
+        fails = int(st.get("fails") or 0) + 1
+        st["fails"] = fails
+        st["ok"] = False
+        st["last_error"] = msg
+        with self._lock:
+            self.state["last_error"] = msg
+        self._round_device_failed = True
+        if isinstance(exc, xiaomi.XiaomiError):
+            # 只有非 999 的业务错误才可能是登录态坏了（999 是抖动，见上）
+            self._biz_error = True
+        self._error(msg, dev, fails)
+        return "fail"
+
+    def _flaky_note(self, dev, exc):
+        """抖动也留个痕：10 分钟最多一条，级别 info（不是错误）。"""
+        now = time.time()
+        with self._lock:
+            if now - self._flaky_logged < RETRY_LOG_GAP:
+                return
+            self._flaky_logged = now
+            n = self.state["flaky"]
+        self.log("%s小米抖了一下（%s），本轮跳过，下一轮自动补（累计 %d 次）"
+                 % (self._tag(dev), _brief(exc), n), "info")
+
+    def _all_devices_failing(self, devs):
+        """所有音箱都在连续失败里吗？
+
+        判断「是不是 token 坏了」不能只看「这一轮一台都没成功」：每台按自己的
+        排期拉，同一轮常常只有一台到点，它抖一下就成了「全失败」。必须要求每一台
+        自己都背着失败计数，才算整体有问题。
+        """
+        return bool(devs) and all(
+            int(self._device_state(d).get("fails") or 0) > 0 for d in devs)
 
     def _loop(self):
         self.state["running"] = True
@@ -517,6 +547,7 @@ class Poller:
                     self._sync_devices(devs)
                     t0 = time.time()
                     ok_n = 0
+                    soft_n = 0
                     polled = 0
                     broke = False
                     for dev in devs:
@@ -531,20 +562,26 @@ class Poller:
                         if polled:
                             self._stop.wait(GAP_MIN)
                         polled += 1
-                        ok = self._poll_device(dev)
-                        if ok:
+                        res = self._poll_device(dev)
+                        if res == "ok":
                             ok_n += 1
+                        elif res == "flaky":
+                            soft_n += 1
                         st = self._device_state(dev)
-                        iv = self._interval if not ok else self._interval_for(dev)
+                        iv = self._interval if res == "fail" else self._interval_for(dev)
                         st["interval"] = round(iv, 2)
                         st["quiet"] = iv > self._interval + 0.01
                         st["next_due"] = time.time() + iv
                     if broke:
                         # 被叫停时这轮是残的：别拿它的耗时覆盖「上轮」，也别再等
                         break
-                    if polled and not ok_n:
-                        # 真拉过且一台都没成功：多半是 token 失效，抛出去让外层重置后重试
-                        raise xiaomi.XiaomiError(self.state["last_error"] or "所有音箱都拉取失败")
+                    if polled and not ok_n and not soft_n and self._all_devices_failing(devs):
+                        # 一台都没拉到、没有一台是抖动、而且每台都在连续失败里：才可能
+                        # 真是 token 坏了。每台独立排期，同一轮常常只有一台到点，光看
+                        # 「这轮全失败」会误判（实测 43 次换 token 里 39 次就是这么被
+                        # 一次 999 骗的）。
+                        raise xiaomi.XiaomiError(
+                            self.state["last_error"] or "所有音箱都拉取失败")
                     if ok_n:
                         self.state["last_ok"] = int(time.time())
                         self.state["last_error"] = ""

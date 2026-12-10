@@ -297,52 +297,40 @@ p._poll_device(dev)
 check("成功一次就把 fails 清零", p._device_state(dev).get("fails") == 0, p._device_state(dev))
 check("恢复时记一条 info", lines[-1][0] == "info" and "已恢复" in lines[-1][1], lines[-1])
 
-# ---------- 11. code=999 立刻重试一次，不记错误 ----------
+# ---------- 11. code=999：跳过本轮，不重试、不记错、不换 token ----------
 calls = {"n": 0}
 
 
 def flaky(*a, **k):
     calls["n"] += 1
-    if calls["n"] == 1:
-        raise xiaomi.XiaomiError("拉对话失败（code=999）")
-    return []
+    raise xiaomi.XiaomiError("拉对话失败（code=999）")
 
 
 lines.clear()
 xiaomi.conversations = flaky
-p._device_state(dev)["fails"] = 0
-ok1 = p._poll_device(dev)
-check("999 后立刻再要一次就能成功", ok1 is True and calls["n"] == 2, (ok1, calls))
-check("这种抖动不写日志、不算失败",
-      lines == [] and p._device_state(dev).get("fails") == 0, lines)
-
-# 连撞两次也不该记：实测有约 0.5% 的概率连着两次
-calls["n"] = 0
-
-
-def flaky2(*a, **k):
-    calls["n"] += 1
-    if calls["n"] <= 2:
-        raise xiaomi.XiaomiError("拉对话失败（code=999）")
-    return []
-
+st = p._device_state(dev)
+st["fails"] = 0
+st["flaky"] = 0
+st["ok"] = None
+p._biz_error = False
+p._flaky_logged = 0
+before = p.state["flaky"]
+res = p._poll_device(dev)
+check("999 只打一次请求，不在同一轮里重试", res == "flaky" and calls["n"] == 1, (res, calls))
+check("抖动不算这台失败", st.get("fails") == 0, st)
+check("抖动不要求换 token", p._biz_error is False, p._biz_error)
+check("抖动记一条 info，不是 warn", [l[0] for l in lines] == ["info"], lines)
+check("抖动单独计数", st.get("flaky") == 1 and p.state["flaky"] == before + 1,
+      (st.get("flaky"), p.state["flaky"], before))
+check("界面别变红", st.get("ok") is None, st.get("ok"))
 
 lines.clear()
-xiaomi.conversations = flaky2
-ok3 = p._poll_device(dev)
-check("连撞两次 999 第三次成功 → 仍不记错误",
-      ok3 is True and calls["n"] == 3 and lines == [], (ok3, calls, lines))
+p._poll_device(dev)
+p._poll_device(dev)
+check("10 分钟内抖动只记一条日志", lines == [], lines)
+check("但计数照样累加", st.get("flaky") == 3, st.get("flaky"))
 
-calls["n"] = 0
-xiaomi.conversations = lambda *a, **k: (_ for _ in ()).throw(
-    xiaomi.XiaomiError("拉对话失败（code=999）"))
-lines.clear()
-ok2 = p._poll_device(dev)
-check("连撞三次才算一次失败", ok2 is False and p._device_state(dev).get("fails") == 1,
-      (ok2, p._device_state(dev)))
-check("只记一条 warn", [l[0] for l in lines] == ["warn"], lines)
-
-# 非 999 的业务错误不该白试三次
+# 非 999 的业务错误：一次就记错，并要求换 token
 calls["n"] = 0
 
 
@@ -352,9 +340,28 @@ def biz(*a, **k):
 
 
 xiaomi.conversations = biz
-p._poll_device(dev)
-check("token 失效这类只试一次", calls["n"] == 1, calls)
+p._biz_error = False
+lines.clear()
+res = p._poll_device(dev)
+check("token 失效这类只试一次", calls["n"] == 1 and res == "fail", (calls, res))
+check("真业务错误仍要求换 token", p._biz_error is True, p._biz_error)
+check("真业务错误记 warn", [l[0] for l in lines] == ["warn"], lines)
 xiaomi.conversations = real_conv
+
+# ---------- 12. 只有一台到点 + 抖动，不算「所有音箱都失败」 ----------
+dev2 = {"name": "北卧", "miot_did": "2", "mina_id": "m2", "hardware": "L05C"}
+p.cfg.devices = [dev, dev2]
+p._device_state(dev)["fails"] = 0
+p._device_state(dev2)["fails"] = 0
+check("都健康时不算全体失败", p._all_devices_failing([dev, dev2]) is False, "")
+p._device_state(dev)["fails"] = 1
+check("只有一台失败 → 不算全体失败", p._all_devices_failing([dev, dev2]) is False, "")
+p._device_state(dev2)["fails"] = 2
+check("两台都在连续失败里 → 才算", p._all_devices_failing([dev, dev2]) is True, "")
+check("没有音箱时不算", p._all_devices_failing([]) is False, "")
+p._device_state(dev)["fails"] = 0
+p._device_state(dev2)["fails"] = 0
+p.cfg.devices = [dev]
 
 # ---------- 收尾 ----------
 xiaomi.time.sleep = _x_sleep

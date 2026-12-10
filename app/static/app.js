@@ -123,6 +123,8 @@ async function refreshStatus() {
   const quietN = devs.filter((d) => d.quiet).length;
   if (quietN) pace.push(quietN + ' 台节奏放慢到 ' + (p.slow_interval || 1) + ' 秒');
   if (p.cycle) pace.push('实际一轮 ' + p.cycle + ' 秒');
+  // 小米 code=999 抖动：跳过一轮、下一轮自动补，不影响采集，只在这里露个脸
+  if (p.flaky) pace.push('小米抖动 ' + p.flaky + ' 次');
   // 推送失败还没补上的：多半是 HA 在重启，队列会自己退避重试
   if (p.queue) {
     pace.push(p.queue + ' 条待补推'
