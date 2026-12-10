@@ -247,6 +247,8 @@ _SPEAK_TAIL = ("电源", "开关", "插座", "插头", "启停")
 
 SOFT_MIN = 0.6        # 字形/拼音相似度低于这个不认
 SOFT_MARGIN = 0.05    # 用「相似」结果时，必须比第二名高出这么多
+DISTINCT_MIN = 0.45   # 并列后比「区别词」：低于这个就当没对上，宁可反问
+DISTINCT_MARGIN = 0.15  # 区别词也得拉开差距，否则还是反问
 HARD_SCORE = 0.9      # 完全命中 / 整串包含的分数下限，比它高就算「硬匹配」
 ACCEPT_MIN = 0.7      # 连这个都不到就当没提设备
 
@@ -504,6 +506,59 @@ def _role_rank(hass, eid, q):
     return 0 if "启停" in name else 1
 
 
+def _by_distinct(hass, text, items, aliases=None):
+    """并列之后，剥掉品类词，只比剩下的「区别词」再判一次。
+
+    为什么需要这一步：实测「打开树干洗衣机」，两台得分**精确相等**（0.790）——
+    因为「洗衣机」三个字是共有的品类词，谁的名字里有它谁就占满分数，
+    真正能区分的那两个字（树干 / 富士 / 复式）反而被淹没了。看分数的算法
+    分不出来，人一眼就能分。
+
+    做法：先找出「口令的后缀、且出现在某台名字里」的最长片段当代词
+    （「树干洗衣机」→「洗衣机」），剥掉之后拿剩下的（「树干」）去比：
+      「树干」vs「洗干」 0.50  ✅
+      「树干」vs「复式」 0.00
+    分不出来（都对不上 / 还是一样像）就返回 None，让调用方反问 —— 宁可问一句。
+
+    items 是 `[(entity_id, 额外的叫法列表)]`。
+    """
+    q = _core(text)
+    if len(q) < 3:
+        return None
+    pool = {}
+    for eid, extra in items:
+        names = [v for v, _ in _looks(hass, eid, aliases)]
+        names.extend(_flat(e) for e in extra or [] if e)
+        pool[eid] = [n for n in names if n]
+
+    # 品类词 = 口令的最长后缀，且它是某一台名字里的连续片段
+    cat = ""
+    for names in pool.values():
+        for v in names:
+            for i in range(1, len(q) - 1):
+                s = q[i:]
+                if len(s) >= 2 and s in v and len(s) > len(cat):
+                    cat = s
+    if not cat:
+        return None
+    rest = q.replace(cat, "")
+    if len(rest) < 2:
+        return None
+
+    scored = []
+    for eid, names in pool.items():
+        lean = [n.replace(cat, "") for n in names]
+        r = max((_similar(rest, n) for n in lean if len(n) >= 2), default=0.0)
+        scored.append((r, eid))
+    scored.sort(key=lambda x: (-x[0], len(x[1])))
+    best = scored[0][0]
+    if best < DISTINCT_MIN:
+        return None
+    if len(scored) > 1 and best - scored[1][0] < DISTINCT_MARGIN:
+        return None
+    return scored[0][1]
+
+
 def match_entity_ex(hass, text, candidates, aliases=None):
     """在候选实体里找被提到的那个。
 
@@ -550,6 +605,11 @@ def match_entity_ex(hass, text, candidates, aliases=None):
     if len(dev_ids) == 1 and None not in dev_ids:
         near.sort(key=lambda r: _role_rank(hass, r[1], q), reverse=True)
         return near[0][1], []
+
+    # 还是并列：别再纠缠「两台都像洗衣机」，剥掉品类词只看区别词
+    pick = _by_distinct(hass, text, [(e, []) for _, e in near], aliases)
+    if pick:
+        return pick, []
 
     return None, [(e, device_label(hass, e)) for _, e in near]
 
@@ -607,7 +667,10 @@ def match_choice(hass, text, options, aliases=None):
     if rows[0][0] < CHOICE_MIN:
         return None
     if len(rows) > 1 and rows[0][0] - rows[1][0] < CHOICE_MARGIN:
-        return None
+        # 两边都沾（「树干洗衣机」对两台都是 0.79）：别再问一遍，
+        # 剥掉品类词再比一次 ——「树干」对「洗干」就分得开了
+        return _by_distinct(
+            hass, text, [(eid, [label]) for eid, label in options], aliases)
     return rows[0][1]
 
 
@@ -931,6 +994,31 @@ def confirm_text(domain, verb, value, state):
         return {"cool": "好的，制冷", "heat": "好的，制热", "dry": "好的，除湿",
                 "fan_only": "好的，送风", "auto": "好的，自动"}.get(value, "好的")
     return "好的"
+
+
+ACK_TEXT = "好的"
+
+
+def ack_text():
+    """先应一声。用户要的是「听见了」，不是等结果。
+
+    极短是有意的：它同时负责把小爱那句错话顶掉，说长了既慢又挡着我们自己。
+    """
+    return ACK_TEXT
+
+
+def done_text(domain, verb, value, state):
+    """回查确认之后的那半句 —— 前面已经说过「好的」，这里不重复。
+
+    「好的，开了」拆成「好的」+「开了」两段播，是为了让回应尽早出口：
+    压住小爱那 0.6 秒之后先说「好的」，查完结果再说「开了」。
+    """
+    text = confirm_text(domain, verb, value, state)
+    if text.startswith("好的，"):
+        return text[3:]
+    if text == "好的":
+        return ""
+    return text
 
 
 def fail_text(name, kind="timeout"):

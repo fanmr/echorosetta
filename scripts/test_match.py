@@ -262,7 +262,24 @@ eid, rivals = m("打开富士洗衣机")
 check("「打开富士洗衣机」→ 复式洗衣机（富士=复式，同音）", eid == DUPLEX, (eid, rivals))
 
 eid, rivals = m("打开树干洗衣机")
-check("「打开树干洗衣机」两台一样像 → 反问", eid is None and len(rivals) == 2, (eid, rivals))
+check("「打开树干洗衣机」→ 洗干一体机（树干=速干/洗干，剥掉「洗衣机」才分得开）",
+      eid == WASH_DRY and not rivals, (eid, rivals))
+
+eid, rivals = m("打开速干洗衣机")
+check("「打开速干洗衣机」→ 洗干一体机", eid == WASH_DRY and not rivals, (eid, rivals))
+
+eid, rivals = m("打开大洗衣机")
+check("「打开大洗衣机」两台一样像 → 反问（区别词也不像，别瞎猜）",
+      eid is None and len(rivals) == 2, (eid, rivals))
+
+check("反问后答「树干洗衣机」也能认出洗干一体机",
+      control.match_choice(hass, "树干洗衣机",
+                           [(WASH_DRY, "洗干一体机"), (DUPLEX, "复式滚筒洗衣机")])
+      == WASH_DRY)
+check("反问后答「洗衣机」两边都沾 → 不瞎猜",
+      control.match_choice(hass, "洗衣机",
+                           [(WASH_DRY, "洗干一体机"), (DUPLEX, "复式滚筒洗衣机")])
+      is None)
 
 eid, rivals = m("打开复式洗衣机")
 check("「打开复式洗衣机」→ 复式洗衣机", eid == DUPLEX, (eid, rivals))
@@ -385,7 +402,7 @@ paused = [c for c in h.services.calls if c[0] == "media_player.media_pause"]
 check("客厅说话 → 停客厅", bool(paused) and paused[0][1]["entity_id"] == SPK,
       h.services.calls)
 
-h = asyncio.run(run("打开树干洗衣机", "客厅音箱", [SPK]))
+h = asyncio.run(run("打开大洗衣机", "客厅音箱", [SPK]))
 check("两台一样像 → 反问，且不执行", not any(
     c[0].startswith("switch.") for c in h.services.calls), h.services.calls)
 check("反问后 8 秒内另一台同句只停嘴（不再问一遍）",
@@ -458,7 +475,7 @@ def said(h):
 
 
 # 实测 12-06：问「要复式滚筒洗衣机，还是洗干一体机」，用户答「洗干」
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("洗干", "客厅音箱")],
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("洗干", "客厅音箱")],
                     {"confirm_entities": []}))
 check("答「洗干」→ 真的开了洗干一体机",
       any(c[0] == "switch.turn_on" and c[1].get("entity_id") == WASH_DRY
@@ -467,22 +484,22 @@ check("答完名字就清掉待挑选",
       not (h.data["echorosetta"]["e1"].get("pending_choice")),
       h.data.get("echorosetta"))
 
-# 小爱把「洗干」听成「速干」也认（只中一个「干」，但要明显偏向一边）
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("速干", "客厅音箱")],
+# 反问后答「速干」（小爱把「洗干」听成「速干」）也要认出来
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("速干", "客厅音箱")],
                     {"confirm_entities": []}))
 check("答「速干」（听错）也能认出洗干一体机",
       any(c[0] == "switch.turn_on" and c[1].get("entity_id") == WASH_DRY
           for c in h.services.calls), h.services.calls)
 
 # 答「复式」→ 另一台
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("复式", "客厅音箱")],
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("复式", "客厅音箱")],
                     {"confirm_entities": []}))
 check("答「复式」→ 开复式滚筒洗衣机",
       any(c[0] == "switch.turn_on" and c[1].get("entity_id") == DUPLEX
           for c in h.services.calls), h.services.calls)
 
 # 「后者」按问话顺序取第二个
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱")], {"confirm_entities": []}))
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱")], {"confirm_entities": []}))
 opts = (h.data["echorosetta"]["e1"].get("pending_choice") or {}).get("options") or []
 asyncio.run(init._handle(h, h.entry, {"query": "后者", "device": {"name": "客厅音箱"},
                                       "rid": "ord"}))
@@ -491,7 +508,7 @@ check("「后者」→ 问话里的第二台",
                              for c in h.services.calls), (opts, h.services.calls))
 
 # 答「洗衣机」两边都沾 → 再问一遍，不动手
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("洗衣机", "客厅音箱")],
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("洗衣机", "客厅音箱")],
                     {"confirm_entities": []}))
 check("两边都沾 → 不瞎猜、不执行",
       not any(c[0].startswith("switch.") for c in h.services.calls), h.services.calls)
@@ -500,14 +517,14 @@ check("再问一遍后仍等着回答",
       bool(h.data["echorosetta"]["e1"].get("pending_choice")), h.data.get("echorosetta"))
 
 # 答「好的」这种压根不是选项的话 → 明确说没听清
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("好的", "客厅音箱")],
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("好的", "客厅音箱")],
                     {"confirm_entities": []}))
 check("答非选项 → 说没听清", any("没听清" in (m or "") for m in said(h)), said(h))
 check("答非选项 → 不动手", not any(c[0].startswith("switch.") for c in h.services.calls),
       h.services.calls)
 
 # 两台都听到同一句答复：只能执行一次
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("洗干", "客厅音箱"),
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("洗干", "客厅音箱"),
                      ("洗干", "北卧音箱")], {"confirm_entities": []}))
 acts2 = [c for c in h.services.calls if c[0] == "switch.turn_on"]
 check("两台听到同一句答复 → 只执行一次", len(acts2) == 1, h.services.calls)
@@ -523,7 +540,7 @@ check("待确认已换成那台设备（启停键）",
       h.data.get("echorosetta"))
 
 # 挑到一半改说别的指令 → 正常执行，待挑选作废
-h = asyncio.run(seq([("打开树干洗衣机", "客厅音箱"), ("打开北卧空调", "客厅音箱")],
+h = asyncio.run(seq([("打开大洗衣机", "客厅音箱"), ("打开北卧空调", "客厅音箱")],
                     {"confirm_entities": []}))
 check("换指令 → 待挑选作废",
       not h.data["echorosetta"]["e1"].get("pending_choice"), h.data.get("echorosetta"))

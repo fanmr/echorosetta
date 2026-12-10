@@ -274,7 +274,8 @@ print("\n先做后说：下发 → 回查 → 才开口")
 
 
 async def t_flow():
-    init.DUCK_MASK = 0.05      # 只验顺序，不必真等 1 秒
+    init.DUCK_MASK = 0.05      # 只验顺序，不必真等
+    init.ACK_GAP = 0.02
     async def turn_on(service, data):
         if service == "switch.turn_on":
             data and None
@@ -288,15 +289,15 @@ async def t_flow():
                         query="打开北卧灯带", speaker=SPK, notify=NOTIFY,
                         device={"name": "客厅音箱"})
     check("webhook 不等回查（任务扔后台）", len(h.tasks) == 1, h.tasks)
-    check("此时还没开口", said(h) == [], h.services.calls)
+    check("先应一声「好的」，不等结果", said(h) == ["好的"], h.services.calls)
     await h.drain()
 
     order = names(h)
-    check("顺序：压音量 → 暂停 → 下发 → 还原 → 开口",
+    check("顺序：压音量 → 暂停 → 还原 + 应声 → 下发 → 说结果",
           order == ["media_player.volume_set", "media_player.media_pause",
-                    "switch.turn_on", "media_player.volume_set",
-                    "notify.send_message"], order)
-    check("说「好的，开了」", said(h) == ["好的，开了"], said(h))
+                    "media_player.volume_set", "notify.send_message",
+                    "switch.turn_on", "notify.send_message"], order)
+    check("说「好的」+「开了」", said(h) == ["好的", "开了"], said(h))
     check("压到 0 又还原成 0.3",
           [c[1].get("volume_level") for c in h.services.calls
            if c[0] == "media_player.volume_set"] == [0, 0.3], h.services.calls)
@@ -312,7 +313,7 @@ async def t_flow():
     await init._execute(h2, opts2, {"_opts": opts2}, entity_id=AC, verb="on",
                         value=None, query="打开空调", speaker=SPK, notify=NOTIFY)
     await h2.drain()
-    check("空调本来就开着 → 仍说「好的，开了」", said(h2) == ["好的，开了"], said(h2))
+    check("空调本来就开着 → 仍说「好的」+「开了」", said(h2) == ["好的", "开了"], said(h2))
 
     # 没成：等满上限后说「没动」
     h3 = new_hass(respond=nothing)
@@ -320,7 +321,8 @@ async def t_flow():
     await init._execute(h3, opts3, {"_opts": opts3}, entity_id=STRIP, verb="on",
                         value=None, query="打开北卧灯带", speaker=SPK, notify=NOTIFY)
     await h3.drain()
-    check("没成 → 说「北卧灯带没动」", said(h3) == ["北卧灯带没动"], said(h3))
+    check("没成 → 说「好的」+「北卧灯带没动」",
+          said(h3) == ["好的", "北卧灯带没动"], said(h3))
     check("没成也要把音量还回去",
           [c[1].get("volume_level") for c in h3.services.calls
            if c[0] == "media_player.volume_set"] == [0, 0.3], h3.services.calls)
@@ -331,7 +333,7 @@ async def t_flow():
     await init._execute(h4, opts4, {"_opts": opts4}, entity_id=VAC, verb="on",
                         value=None, query="启动扫地机", speaker=SPK, notify=NOTIFY)
     await h4.drain()
-    check("判不了 → 按已下发说「好的，开了」", said(h4) == ["好的，开了"], said(h4))
+    check("判不了 → 按已下发说「好的」+「开了」", said(h4) == ["好的", "开了"], said(h4))
 
     # 服务调用当场报错：立刻说「没响应」，不用等回查
     async def boom(service, data):
@@ -342,7 +344,8 @@ async def t_flow():
     opts5 = dict(opts, verify_delay=2.0)
     await init._execute(h5, opts5, {"_opts": opts5}, entity_id=STRIP, verb="on",
                         value=None, query="打开北卧灯带", speaker=SPK, notify=NOTIFY)
-    check("调用报错 → 立刻开口（不等 2 秒）", said(h5) == ["北卧灯带没响应"], said(h5))
+    check("调用报错 → 应过声后立刻说「没响应」（不等 2 秒）",
+          said(h5) == ["好的", "北卧灯带没响应"], said(h5))
     check("报错时不留后台任务", not h5.tasks, h5.tasks)
 
     # 回查秒回也别急着还音量：小爱那句可能还在说
@@ -356,7 +359,29 @@ async def t_flow():
     await h6.drain()
     dt = time.time() - t0
     init.DUCK_MASK = keep
-    check("设备秒回 → 也要压够遮罩窗口才开口", dt >= 0.35, round(dt, 2))
+    check("设备秒回 → 也要压够遮罩窗口才应声", dt >= 0.35, round(dt, 2))
+
+    # 设备秒回时回查 0 毫秒就命中，两句会挤在一起 —— 「好的」被「开了」截断。
+    # ACK_GAP 保证第一句说完，第二句才接上。
+    keep_gap = init.ACK_GAP
+    init.ACK_GAP = 0.3
+    h7 = new_hass()
+    h7._states[STRIP].state = "off"
+
+    async def turn_on7(service, data):
+        if service == "switch.turn_on":
+            h7._states[STRIP].state = "on"
+
+    h7.services.respond = turn_on7
+    opts7 = dict(opts, verify_delay=2.0)
+    t0 = time.time()
+    await init._execute(h7, opts7, {"_opts": opts7}, entity_id=STRIP, verb="on",
+                        value=None, query="打开北卧灯带", speaker=SPK, notify=NOTIFY)
+    await h7.drain()
+    dt = time.time() - t0
+    init.ACK_GAP = keep_gap
+    check("两句之间留足间隔（「好的」不被截断）", dt >= 0.3, round(dt, 2))
+    check("间隔之后仍说完整两句", said(h7) == ["好的", "开了"], said(h7))
 
 
 asyncio.run(t_flow())
@@ -369,6 +394,7 @@ print("\n回执")
 
 async def t_trace():
     init.DUCK_MASK = 0.05
+    init.ACK_GAP = 0.02
     async def turn_on(service, data):
         if service == "switch.turn_on":
             h._states[STRIP].state = "on"
@@ -383,7 +409,8 @@ async def t_trace():
     await h.drain()
     check("回执记了「成了」", (tr.get("verify") or {}).get("ok") is True, tr.get("verify"))
     check("回执记了耗时", isinstance((tr.get("verify") or {}).get("ms"), int), tr.get("verify"))
-    check("回执记了说的话", (tr.get("hush") or {}).get("text") == "好的，开了", tr.get("hush"))
+    check("回执记了两句（应声 + 结果）",
+          (tr.get("hush") or {}).get("text") == "好的 · 开了", tr.get("hush"))
 
     h2 = new_hass(respond=lambda s, d: asyncio.sleep(0))
     opts2 = dict(opts, verify_delay=0.5)

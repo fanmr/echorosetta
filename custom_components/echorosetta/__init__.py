@@ -61,12 +61,18 @@ RID_TTL = 60          # 同一个 requestId 在这么多秒内只处理一次
 # （TrackFerry 也专门做了「程序意外退出，下次启动补上恢复」）。
 DUCK_STORE_KEY = DOMAIN + ".duck"
 DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
-# 要补话时也得压一会儿再还：拉云端记录天生慢 1~2 秒，等我们动手时小爱已经
-# 说了小半句，而 pause 在 L05C 这类老音箱上是空转（实测那台的 media_player
-# 状态永远停在 on，从没出现过 paused）。这时候音量 0 是唯一的遮挡，
-# 一压就还（几十毫秒）等于没压 —— 还原那一刻它接着往下说，用户还是听到半句。
-# 1 秒 ≈ 小爱一句设备指令剩下的尾巴；代价是「好的，关了」晚 1 秒出口。
-DUCK_MASK = 1.0
+# 要出声时也得压一会儿再还：拉云端记录天生慢 1~2 秒，等我们动手时小爱已经
+# 说了小半句，而 pause 在 L05C 这类老音箱上是空转（实测那台的状态永远停在
+# on，从没出现过 paused）。这时候音量 0 是唯一的遮挡。
+#
+# 0.6 秒是「遮到我们自己的播报到达」的长度，不是「遮到小爱说完」——后者做不到
+# （音量归零只让它听不见，播放还在推进），也不必要：实测我们的播报会把小爱
+# 那句直接顶掉。压太久反而白等：用户要的是尽快听见「好的」。
+DUCK_MASK = 0.6
+# 「好的」和结果那半句之间至少隔这么久。
+# 设备秒回时回查 0 毫秒就命中，两句会挤在一起 ——「好的」说了一半就被「开了」
+# 截断，听起来像「好…开了」。0.8 秒 ≈ 「好的」说完 + 播报到达的余量。
+ACK_GAP = 0.8
 # 回查轮询间隔：本地设备通常 0.4~1 秒就上报，一命中立刻开口，
 # 别死等满「回查秒数」才说话。
 POLL_STEP = 0.4
@@ -592,12 +598,27 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     raw = opts.get(CONF_VERIFY)
     delay = float(DEFAULT_VERIFY if raw is None else raw)
 
-    # ① 先打断小爱，但**先不说话**：成没成要等回查。以前这里立刻说「好的，开了」，
-    #    四秒后回查没过又说「没响应」，等于先报了个假账。
-    #    压住的音量一直保持到要开口那一刻（见 _speak），中间正好把小爱那句
-    #    错话整句盖掉 —— 老音箱 pause 空转，这是唯一能盖住它的办法。
-    #    hold 是兜底：万一后面抛异常没人调 _speak，delay+2 秒后也会自己还回去。
-    await _hush(hass, speaker, info, hold=(delay + 2.0) if delay > 0 else None)
+    # ① 先打断小爱：压住音量，遮掉它正在说的那半句。
+    #    hold 是兜底：万一后面抛异常没人调 _speak，也会自己还回去。
+    _, ducked = await _hush(
+        hass, speaker, info, hold=(delay + DUCK_MASK + 2.0) if delay > 0 else None)
+
+    # ② 压够遮罩窗口就还原，先应一声「好的」——用户半秒内就有回应，
+    #    不用干等回查。这句播报同时把小爱那句错话顶掉（老音箱 pause 空转，
+    #    音量 0 加我们自己的声音是唯一盖得住它的办法）。
+    #    查完结果再补一句「开了 / 没动」（见 _finish）。
+    if delay > 0:
+        if ducked:
+            await asyncio.sleep(DUCK_MASK)
+        elif speaker:
+            await asyncio.sleep(0.2)      # 纯暂停时留一点生效时间
+        await _speak(hass, speaker, notify, control.ack_text(), info)
+        # 小米云常把同一句报两条，第二条 1~2 秒后才到。这条链路后面还要说
+        # 「开了」，不能让那声「只停嘴」把音量压掉、把我们自己闷住。
+        if info is not None:
+            info["ack_at"] = time.time()
+            info["say_until"] = max(float(info.get("say_until") or 0),
+                                    time.time() + delay + 1.0)
 
     # 「启动」启停键之前先把同一台设备的电源打开（洗衣机是电源 + 启停两个开关）。
     # 这是「启动」的前提，不是擅自加戏：只开电源机器不会转。
@@ -642,16 +663,17 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
         "power": pwr,
     })
 
-    ok_text = control.confirm_text(domain, verb, value, state)
     if delay > 0:
         # 回查 + 补话放到后台：webhook 那头别被拖住（采集器超时是 8 秒，
-        # 而这里最多要等 delay 秒）。
+        # 而这里最多要等 delay 秒）。「好的」已经出口了，这里只说结果那半句。
         hass.async_create_task(
-            _finish(hass, entity_id, service, extra, name, ok_text,
+            _finish(hass, entity_id, service, extra, name,
+                    control.done_text(domain, verb, value, state),
                     speaker, notify, info, tr, delay))
     else:
-        # 没开回查：这条链路就到「已下发」为止，直接说成功
-        await _speak(hass, speaker, notify, ok_text, info)
+        # 没开回查：这条链路就到「已下发」为止。前面没应过声，这里说完整的一句
+        await _speak(hass, speaker, notify,
+                     control.confirm_text(domain, verb, value, state), info)
 
 
 async def _wait_result(hass: HomeAssistant, entity_id: str, service: str, extra,
@@ -697,11 +719,15 @@ async def _finish(hass: HomeAssistant, entity_id: str, service: str, extra, name
         _LOGGER.warning("%s 执行 %s 后 %.1f 秒没变成期望状态（%s），可能设备没响应",
                         entity_id, service, delay, why)
 
-    # 回查快的时候（本地设备 0.4 秒就上报）别急着还音量 —— 那会儿小爱可能
-    # 还在说它那句错话，一还原就漏出来。至少压够遮罩窗口再开口。
-    left = DUCK_MASK - ms / 1000.0
-    if left > 0:
-        await asyncio.sleep(left)
+    # 「好的」刚出口，别立刻把它截断 —— 至少让它说完再补结果。
+    # 设备秒回时回查 0 毫秒就命中，不等这一下两句会挤成「好…开了」。
+    ack_at = float((info or {}).get("ack_at") or 0)
+    if ack_at:
+        gap = ACK_GAP - (time.time() - ack_at)
+        if gap > 0:
+            await asyncio.sleep(gap)
+
+    # 音量在说「好的」那会儿已经还过了，这里只补结果那半句
     await _speak(hass, speaker, notify,
                  ok_text if ok is not False else control.fail_text(name), info)
 
@@ -1136,7 +1162,11 @@ async def _speak(hass: HomeAssistant, speaker, notify, text: str,
             "notify", "send_message", {"entity_id": notify, "message": text}, blocking=True)
         if info is not None:
             info["say_speaker"] = speaker
-            info["say_until"] = time.time() + min(6.0, 0.4 + 0.22 * len(text))
+            # 只说「好的」时保护窗口只有 0.8 秒，而重复记录 1~2 秒后才到。
+            # 取最大值，别把 _execute 里为整条链路预留的窗口缩短回去。
+            info["say_until"] = max(
+                float(info.get("say_until") or 0),
+                time.time() + min(6.0, 0.4 + 0.22 * len(text)))
     except Exception as exc:
         _LOGGER.debug("补句失败: %s", exc)
     _trace_said(info, text)
@@ -1155,7 +1185,11 @@ def _trace_hush(info, mode, ducked, speaker) -> None:
 
 
 def _trace_said(info, text) -> None:
-    """把「说了什么」补进回执：先做后说时，话是回查完才出口的。"""
+    """把「说了什么」补进回执。
+
+    「先做后说」会分两次开口（「好的」→「开了」），两段都留着，
+    状态页才看得出中间那句应声有没有真的发出去。
+    """
     if info is None or not text:
         return
     tr = info.get("_tr")
@@ -1166,7 +1200,9 @@ def _trace_said(info, text) -> None:
         tr["hush"] = {"ok": True, "text": text, "quiet": False,
                       "mode": "", "duck": False, "why": ""}
         return
-    h["text"] = text
+    old = str(h.get("text") or "")
+    if text not in old.split(" · "):
+        h["text"] = (old + " · " + text) if old else text
     h["quiet"] = False
 
 
