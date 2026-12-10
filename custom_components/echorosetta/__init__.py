@@ -69,14 +69,21 @@ DUCK_HOLD = 2.5       # 纯停嘴（不补话）时，压住这么久再恢复
 # 说了小半句，而 pause 在 L05C 这类老音箱上是空转（实测那台的状态永远停在
 # on，从没出现过 paused）。这时候音量 0 是唯一的遮挡。
 #
-# 0.6 秒是「遮到我们自己的播报到达」的长度，不是「遮到小爱说完」——后者做不到
-# （音量归零只让它听不见，播放还在推进），也不必要：实测我们的播报会把小爱
-# 那句直接顶掉。压太久反而白等：用户要的是尽快听见「好的」。
-DUCK_MASK = 0.6
+# 压多久 = **压到小爱把那句回复说完**，按回复字数估（0.22 秒/字，和 say_until 同一套）。
+# 记录里的 `t` 是这句对话发生的时间，采集器把它推过来时已经过去 1~2 秒，
+# 所以「还要说」= 估的总时长 − 已经过去的时间。
+#
+# 为什么不再用固定 0.6 秒：实测「没有发现可以操作的洗衣机，先去米家绑定设备吧」
+# 20 个字要说 4 秒多，固定 0.8 秒只盖住开头两三个字，后面全漏（用户听到「小爱
+# 说全了」）。而音箱是**排队播**的 —— 实测我们的「好的」「关了」本来就排在小爱
+# 后面才出声，压久一点并不会让回话更晚，纯粹把它的废话静音掉。
+DUCK_MASK = 0.6           # 最少压这么久：短回复（「好的」两个字）这就够
+DUCK_MASK_MAX = 5.0       # 最多压这么久：再长的回复也不让回话拖到 5 秒开外
+SPEECH_SEC_PER_CHAR = 0.22    # 小爱说话的语速估算（秒/字）
 # 「好的」和结果那半句之间至少隔这么久。
 # 设备秒回时回查 0 毫秒就命中，两句会挤在一起 ——「好的」说了一半就被「开了」
-# 截断，听起来像「好…开了」。0.8 秒 ≈ 「好的」说完 + 播报到达的余量。
-ACK_GAP = 0.8
+# 截断，听起来像「好…开了」。0.8 秒实测还是被听成一句「好的，关了」，拉到 1.5 秒。
+ACK_GAP = 1.5
 # 回查轮询间隔：本地设备通常 0.4~1 秒就上报，一命中立刻开口，
 # 别死等满「回查秒数」才说话。
 POLL_STEP = 0.4
@@ -293,6 +300,9 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
     info["_tr"] = tr        # _act / _execute 直接往里填，省得一路传参数
     info["_opts"] = opts    # 压住小爱的档位在设置里，_hush_and_say 要按台查
     info["_dev_name"] = device_name
+    # 「要压多久」靠这两样算：小爱回了多长、这句是几点发生的（见 _mask_len）
+    info["_answer"] = str(payload.get("answer") or "")
+    info["_heard_at"] = _payload_time(payload.get("t"))
 
     # 同一台音箱的 rid 才算重复：不同房间各自听到的是两条独立的事件
     rid = (payload.get("rid") or "").strip()
@@ -605,17 +615,20 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     delay = float(DEFAULT_VERIFY if raw is None else raw)
 
     # ① 先打断小爱：压住音量，遮掉它正在说的那半句。
+    #    mask 按它这句回复还剩多少字算（长回复能压到 5 秒），
     #    hold 是兜底：万一后面抛异常没人调 _speak，也会自己还回去。
+    mask = _mask_len(info)
     _, ducked = await _hush(
-        hass, speaker, info, hold=(delay + DUCK_MASK + 2.0) if delay > 0 else None)
+        hass, speaker, info, mask=mask,
+        hold=(delay + mask + 2.0) if delay > 0 else None)
 
-    # ② 压够遮罩窗口就还原，先应一声「好的」——用户半秒内就有回应，
-    #    不用干等回查。这句播报同时把小爱那句错话顶掉（老音箱 pause 空转，
+    # ② 压到小爱说完就还原，先应一声「好的」——用户不用干等回查。
+    #    这句播报同时把小爱那句错话顶掉（老音箱 pause 空转，
     #    音量 0 加我们自己的声音是唯一盖得住它的办法）。
     #    查完结果再补一句「开了 / 没动」（见 _finish）。
     if delay > 0:
         if ducked:
-            await asyncio.sleep(DUCK_MASK)
+            await asyncio.sleep(mask)
         elif speaker:
             await asyncio.sleep(0.2)      # 纯暂停时留一点生效时间
         await _speak(hass, speaker, notify, control.ack_text(), info)
@@ -1114,8 +1127,30 @@ def _hush_mode(hass, speaker, info=None):
     return norm_hush(opts.get(CONF_HUSH_DEFAULT))
 
 
+def _payload_time(t) -> float:
+    """记录里的本地时间（2026-12-10T18:49:30）→ 时间戳；解析不了返回 0。"""
+    try:
+        return time.mktime(time.strptime(str(t), "%Y-%m-%dT%H:%M:%S"))
+    except Exception:      # noqa: BLE001 —— 老采集器不带 t，退回最小遮罩就行
+        return 0.0
+
+
+def _mask_len(info) -> float:
+    """这一轮要把音量压多久：压到小爱把那句回复说完。
+
+    采集器推过来时小爱已经说了 1~2 秒，所以算的是「还剩多少」；
+    短回复（「好的」两个字）压最小那档就够，长回复按字数往上加，最多 5 秒。
+    """
+    ans = str((info or {}).get("_answer") or "")
+    heard_at = float((info or {}).get("_heard_at") or 0)
+    if not ans or not heard_at:
+        return DUCK_MASK
+    left = SPEECH_SEC_PER_CHAR * len(ans) - (time.time() - heard_at)
+    return min(DUCK_MASK_MAX, max(DUCK_MASK, left + 0.15))
+
+
 async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
-                hold: float | None = None):
+                hold: float | None = None, mask: float | None = None):
     """打断小爱：按这台音箱的档位压音量 / 暂停。返回 (mode, ducked)。
 
     和 `_hush_and_say` 的区别是**不说话、也不立刻还音量** —— 走「先做后说」的
@@ -1145,10 +1180,13 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
     ducked = mode == HUSH_DUCK and results[0] is True   # 异常对象也是真值，必须比 is True
 
     if ducked:
-        delay = DUCK_HOLD if hold is None else float(hold)
+        # 兜底定时器必须比「压多久」更晚：不然压到一半自己把音量还了，
+        # 小爱接着响，我们的话还没出口
+        delay = float(hold) if hold is not None else max(
+            DUCK_HOLD, (mask or 0) + 0.5)
         if not _schedule_unduck(hass, speaker, delay):
             await _unduck(hass, speaker)
-    _trace_hush(info, mode, ducked, speaker)
+    _trace_hush(info, mode, ducked, speaker, mask)
     return mode, ducked
 
 
@@ -1172,14 +1210,17 @@ async def _speak(hass: HomeAssistant, speaker, notify, text: str,
             # 取最大值，别把 _execute 里为整条链路预留的窗口缩短回去。
             info["say_until"] = max(
                 float(info.get("say_until") or 0),
-                time.time() + min(6.0, 0.4 + 0.22 * len(text)))
+                time.time() + min(6.0, 0.4 + SPEECH_SEC_PER_CHAR * len(text)))
     except Exception as exc:
-        _LOGGER.debug("补句失败: %s", exc)
+        # 说出来才算说过：以前这里只记 debug、回执照样写「已说」，
+        # 真丢了一句时界面和日志都看不出来（实测排查了半天才发现）
+        _LOGGER.warning("补话失败（%s）：%s", text, exc)
+        return
     _trace_said(info, text)
 
 
-def _trace_hush(info, mode, ducked, speaker) -> None:
-    """回执第三步：压没压住、用的哪档。只记第一次，别被后面的「只停嘴」盖掉。"""
+def _trace_hush(info, mode, ducked, speaker, mask=None) -> None:
+    """回执第三步：压没压住、用的哪档、压了多久。只记第一次，别被后面的「只停嘴」盖掉。"""
     if info is None:
         return
     tr = info.get("_tr")
@@ -1187,6 +1228,7 @@ def _trace_hush(info, mode, ducked, speaker) -> None:
         return
     tr["hush"] = {"ok": bool(speaker), "text": "", "quiet": not speaker,
                   "mode": mode or "", "duck": bool(ducked),
+                  "mask": round(float(mask), 1) if mask else 0,
                   "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
 
 
@@ -1229,12 +1271,13 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
         而 pause 在 L05C 这类老音箱上是空转（状态永远停在 on）。
         音量归零能把「打断生效前的那一小段」直接遮掉。
     """
-    mode, ducked = await _hush(hass, speaker, info)
+    mask = _mask_len(info)
+    mode, ducked = await _hush(hass, speaker, info, mask=mask)
     if text:
         if ducked:
             # 压够再还：一压就还（实测只有 60 毫秒）等于没压，还原那一刻
             # 小爱接着往下说，用户听到的还是半句。
-            await asyncio.sleep(DUCK_MASK)
+            await asyncio.sleep(mask)
         else:
             await asyncio.sleep(0.2)      # 纯暂停时留一点生效时间
         await _speak(hass, speaker, notify, text, info)

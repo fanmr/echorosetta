@@ -318,6 +318,32 @@ async def t_say():
 
 asyncio.run(t_say())
 
+# ---------- 压多久：按小爱这句回复还剩多少字算 ----------
+# 固定 0.6 秒只盖得住开头两三个字，而「没有发现可以操作的洗衣机，先去米家
+# 绑定设备吧」有 20 个字、要说 4 秒多 —— 用户听到的就是「小爱说全了」。
+_now = time.time()
+
+
+def mask_of(answer, ago=0.0, heard=True):
+    return init._mask_len({"_answer": answer,
+                           "_heard_at": (_now - ago) if heard else 0})
+
+
+check("短回复（「好的」两个字）回落成最小遮罩",
+      mask_of("好的", 1.0) == init.DUCK_MASK, mask_of("好的", 1.0))
+check("长回复按字数往上加：22 字 ≈ 4.8 秒（含逗号，逗号也要停顿）",
+      4.7 <= mask_of("没有发现可以操作的洗衣机，先去米家绑定设备吧") <= 5.0,
+      mask_of("没有发现可以操作的洗衣机，先去米家绑定设备吧"))
+check("已经过去 3 秒 → 只补剩下的",
+      1.8 <= mask_of("没有发现可以操作的洗衣机，先去米家绑定设备吧", 3.0) <= 2.0,
+      mask_of("没有发现可以操作的洗衣机，先去米家绑定设备吧", 3.0))
+check("超长回复不无限压：封顶 5 秒",
+      mask_of("啊" * 60) == init.DUCK_MASK_MAX, mask_of("啊" * 60))
+check("没有回复文本 → 最小遮罩", mask_of("") == init.DUCK_MASK, mask_of(""))
+check("老采集器不带 t → 最小遮罩", mask_of("啊" * 20, heard=False) == init.DUCK_MASK,
+      mask_of("啊" * 20, heard=False))
+check("两句之间留够间隔（0.8 秒实测被听成一句）", init.ACK_GAP >= 1.2, init.ACK_GAP)
+
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
 if bad:
     print("失败：", bad)
