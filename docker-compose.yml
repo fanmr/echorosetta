@@ -1,7 +1,9 @@
 services:
   echorosetta:
+    # 想直接用构建好的多架构镜像：删掉下面这行 build，把 image 换成
+    # ghcr.io/fanmr/echorosetta:0.6.0（或 :latest），然后 docker compose up -d
     build: .
-    image: echorosetta:0.5.0
+    image: echorosetta:0.6.0
     container_name: echorosetta
     restart: unless-stopped
     ports:

@@ -1,0 +1,109 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "EchoRosetta",
+        "description": "Start with **Devices & speakers** to choose what may be taken over and which speaker answers; use **Pick Xiaomi devices** for Mi Home devices Xiaomi Assistant cannot control. Every screen is saved when you press **Submit** — press **Finish** to leave.\n\nCurrent: {summary}",
+        "menu_options": {
+          "edit": "Devices & speakers",
+          "mi_pick": "Pick Xiaomi devices",
+          "save": "Finish"
+        }
+      },
+      "edit": {
+        "title": "Devices & speakers",
+        "description": "Choose which devices voice commands may take over.\n\nOnly **non-Xiaomi** devices are listed here: Xiaomi Assistant controls Mi Home devices itself, and taking them over would run every command twice, so they live behind **Pick Xiaomi devices** instead — if a Mi Home device really cannot be controlled by Xiaomi Assistant but Home Assistant can (unrecognised model, wrapped by Switch as X), go back one screen and pick it there.\n\n**Xiaomi speakers**: select the speakers the collector is polling. One speaker maps to one `media_player`: when Xiaomi Assistant cannot handle a sentence, EchoRosetta stops that speaker mid-sentence and answers in its place. The `notify.xxx_play_text` entity used to speak is matched automatically by the same device's `device_id` — no separate configuration. If the speaker has no notify entity it is only silenced, and the action still runs.\n\nMultiple speakers: the collector reports the device name from Mi Home (e.g. \"北卧音箱\"); the media_player is matched by name. You do not have to tick anything — if Home Assistant has a device with the same name, its media_player is used automatically. Only when Home Assistant has no such speaker does EchoRosetta run the action silently.\n\nMis-heard names: put your own wording into **Aliases**.",
+        "data": {
+          "entities": "Devices that may be taken over",
+          "speakers": "Xiaomi speakers (multi-select)",
+          "verify_delay": "Verify for (seconds)",
+          "trace_url": "Collector URL (optional)",
+          "enabled": "Enable takeover",
+          "confirm_entities": "Devices requiring confirmation",
+          "aliases": "Aliases (optional)",
+          "hush_default": "How to silence Xiaomi Assistant",
+          "hush": "Per-speaker override (optional)"
+        },
+        "data_description": {
+          "entities": "Only non-Xiaomi devices are listed; Mi Home devices you picked earlier also appear here — untick one to stop taking it over",
+          "speakers": "One speaker maps to one media_player, matching the speakers ticked in the collector. If the name does not match, it stays silent (only the speaker that actually heard the sentence is silenced and replies — it never talks in another room). If Home Assistant has no media_player for that speaker, the action runs without a spoken reply. The notify entity is found on the same device automatically",
+          "verify_delay": "How long to wait at most: say \"好的\" first, then re-check every 0.4 s and say the result as soon as it is confirmed (most devices within 1 s); if nothing changed by the deadline, say it did not move. 0 = no verification, say the whole sentence at once",
+          "trace_url": "Usually detected automatically. Fill it in only when Home Assistant cannot reach the auto-detected address (reverse proxy, different subnet), e.g. `http://192.168.1.10:19991`. Once connected, the collector page can draw the whole chain: was Xiaomi Assistant interrupted, which device moved, did it work. Without it the takeover still works — only the last three steps are missing",
+          "confirm_entities": "For these devices, saying \"start\" (启动) or \"turn off\" (关闭) first gets a question, and you have to repeat the sentence to execute it (handy for a washing machine you cannot undo). \"Turn on\" (打开) is not intercepted — it only powers the device",
+          "aliases": "One per line: `switch.xxx = washing machine, tower`. Xiaomi Assistant mishears names all the time (measured: \"复式\" → \"富士\", \"洗干\" → \"树干\"); wording written here wins. With two similar devices at home, use it to tell \"the washing machine\" apart",
+          "hush_default": "**Duck** (recommended): drop this speaker's volume to 0, then pause, and restore the volume before speaking — muting hides the gap before the interrupt lands, and it also works on old speakers where pause does nothing (e.g. L05C). **Gentle**: pause only. Enough for speakers like L17A whose pause really works, and one command less",
+          "hush": "One per line, per speaker: `北卧音箱 = duck`, `客厅音箱 = gentle`. Either the speaker name from the collector or `media_player.xxx` works; anything not listed uses the setting above. Which speaker needs which mode is a matter of testing: L05C ignores pause, L17A honours it"
+        }
+      },
+      "mi_pick": {
+        "title": "Pick Xiaomi devices to take over",
+        "description": "Only Mi Home devices are listed here ({count}). Whatever is ticked is already taken over. After submitting you return to the previous screen and the picked devices show up in the takeover list.\n\nXiaomi Assistant already controls these, so ticking one means \"Xiaomi Assistant does it once, Home Assistant does it again\". Only tick what it genuinely cannot handle — unsupported models, or devices wrapped by something like Switch as X so that Xiaomi Assistant no longer recognises them.",
+        "data": {
+          "mi_pick": "Mi Home devices taken over by Home Assistant"
+        },
+        "data_description": {
+          "mi_pick": "Tick to add to the takeover list; untick to remove"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EchoRosetta · Settings",
+        "description": "Current: {summary}\n\nLast reported by the collector: {heard}\n\nPress **Devices & speakers** to change the takeover list and speakers; use **Pick Xiaomi devices** to add Mi Home devices Xiaomi Assistant cannot control. Every screen is saved when you press **Submit** — press **Finish** to leave.",
+        "menu_options": {
+          "edit": "Devices & speakers",
+          "mi_pick": "Pick Xiaomi devices",
+          "save": "Finish"
+        }
+      },
+      "edit": {
+        "title": "Devices & speakers",
+        "description": "Only **non-Xiaomi** devices are listed here; Mi Home devices live behind **Pick Xiaomi devices** on the previous screen.\n\nLast reported by the collector: {heard}\n\n**Xiaomi speakers**: pick the ones listed above. One speaker maps to one media_player, which does the silencing and the spoken reply; the notify entity is matched by the same device automatically, no separate configuration.\n\nThe first field is the webhook URL the collector needs. It is read-only: click into the box, press Ctrl+A and copy it into the collector's Output · Webhook setting. If it only shows an /api/webhook/… path, Home Assistant has no internal URL configured — set it under Settings → System → Network and come back.\n\nMultiple speakers: the collector reports the device name from Mi Home (e.g. \"北卧音箱\"); the media_player is matched by name. You do not have to tick anything — if Home Assistant has a device with the same name, its media_player is used automatically. Only when Home Assistant has no such speaker does EchoRosetta run the action silently.\n\nMis-heard names: put your own wording into **Aliases**.",
+        "data": {
+          "webhook_url": "Webhook URL (read-only, select to copy)",
+          "entities": "Devices that may be taken over",
+          "speakers": "Xiaomi speakers (multi-select)",
+          "verify_delay": "Verify for (seconds)",
+          "trace_url": "Collector URL (optional)",
+          "enabled": "Enable takeover",
+          "confirm_entities": "Devices requiring confirmation",
+          "aliases": "Aliases (optional)",
+          "hush_default": "How to silence Xiaomi Assistant",
+          "hush": "Per-speaker override (optional)"
+        },
+        "data_description": {
+          "webhook_url": "Click into the field and press Ctrl+A to select it all; removing and re-adding the integration creates a new one",
+          "entities": "Only non-Xiaomi devices are listed; Mi Home devices you picked earlier also appear here — untick one to stop taking it over",
+          "speakers": "One speaker maps to one media_player, matching the speakers ticked in the collector. If the name does not match, it stays silent (only the speaker that actually heard the sentence is silenced and replies — it never talks in another room). If Home Assistant has no media_player for that speaker, the action runs without a spoken reply. The notify entity is found on the same device automatically",
+          "verify_delay": "How long to wait at most: say \"好的\" first, then re-check every 0.4 s and say the result as soon as it is confirmed (most devices within 1 s); if nothing changed by the deadline, say it did not move. 0 = no verification, say the whole sentence at once",
+          "trace_url": "Usually detected automatically. Fill it in only when Home Assistant cannot reach the auto-detected address (reverse proxy, different subnet), e.g. `http://192.168.1.10:19991`. Once connected, the collector page can draw the whole chain: was Xiaomi Assistant interrupted, which device moved, did it work. Without it the takeover still works — only the last three steps are missing",
+          "confirm_entities": "For these devices, saying \"start\" (启动) or \"turn off\" (关闭) first gets a question, and you have to repeat the sentence to execute it (handy for a washing machine you cannot undo). \"Turn on\" (打开) is not intercepted — it only powers the device",
+          "aliases": "One per line: `switch.xxx = washing machine, tower`. Xiaomi Assistant mishears names all the time (measured: \"复式\" → \"富士\", \"洗干\" → \"树干\"); wording written here wins. With two similar devices at home, use it to tell \"the washing machine\" apart",
+          "hush_default": "**Duck** (recommended): drop this speaker's volume to 0, then pause, and restore the volume before speaking — muting hides the gap before the interrupt lands, and it also works on old speakers where pause does nothing (e.g. L05C). **Gentle**: pause only. Enough for speakers like L17A whose pause really works, and one command less",
+          "hush": "One per line, per speaker: `北卧音箱 = duck`, `客厅音箱 = gentle`. Either the speaker name from the collector or `media_player.xxx` works; anything not listed uses the setting above. Which speaker needs which mode is a matter of testing: L05C ignores pause, L17A honours it"
+        }
+      },
+      "mi_pick": {
+        "title": "Pick Xiaomi devices to take over",
+        "description": "Only Mi Home devices are listed here ({count}). Whatever is ticked is already taken over. After submitting you return to the previous screen and the picked devices show up in the takeover list.\n\nXiaomi Assistant already controls these, so ticking one means \"Xiaomi Assistant does it once, Home Assistant does it again\". Only tick what it genuinely cannot handle — unsupported models, or devices wrapped by something like Switch as X so that Xiaomi Assistant no longer recognises them.",
+        "data": {
+          "mi_pick": "Mi Home devices taken over by Home Assistant"
+        },
+        "data_description": {
+          "mi_pick": "Tick to add to the takeover list; untick to remove"
+        }
+      }
+    }
+  },
+  "services": {
+    "simulate": {
+      "name": "Simulate a command",
+      "description": "Feed a sentence straight into the takeover logic, bypassing the speaker — useful for debugging matching and actions"
+    }
+  }
+}

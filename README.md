@@ -5,11 +5,12 @@
 <h1 align="center">EchoRosetta</h1>
 
 <p align="center">  
-  小爱音箱听到的每一句话，都能变成你的指令。  
+  小爱音箱听到的每一句话，都能变成你的指令。<br>
+  <sub>中文 · <a href="README.en.md">English</a></sub>  
 </p>
 
 <p align="center">  
-  <img alt="version" src="https://img.shields.io/badge/version-0.5.0-blue">  
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.0-blue">  
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">  
   <img alt="python" src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white">  
   <img alt="deps" src="https://img.shields.io/badge/dependencies-0-brightgreen">  
@@ -97,14 +98,25 @@ docker compose up -d --build
 > 代码是打进镜像的（只有 `data/` 是挂载卷）。拉了新代码后要重新构建，
 > 否则网页和接口跑的还是旧镜像里的那一份：`docker compose up -d --build`。
 
-不用 compose 也行：
+不用 compose 也行。自己构建：
 
 ```bash
-docker build -t echorosetta:0.5.0 .
+docker build -t echorosetta:0.6.0 .
 docker run -d --name echorosetta -p 19991:8080 \
   -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
-  --restart unless-stopped echorosetta:0.5.0
+  --restart unless-stopped echorosetta:0.6.0
 ```
+
+或者直接拉已经构建好的多架构镜像（amd64 + arm64 是同一个 tag，按机器架构自动选）：
+
+```bash
+docker run -d --name echorosetta -p 19991:8080 \
+  -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
+  --restart unless-stopped ghcr.io/fanmr/echorosetta:0.6.0
+```
+
+> 镜像标签有三种：`0.6.0`（钉死版本）、`0.6`（跟着小版本走）、`latest`。
+> 升级就是 `docker pull ghcr.io/fanmr/echorosetta:latest` 再重建容器，`data/` 不受影响。
 
 > 容器内固定监听 8080，宿主机端口随便改（compose 默认映射到 19991）。  
 > 不想用 Docker：`pip install` 都不用，`DATA_DIR=./data PORT=8080 python -m app.main` 即可。
@@ -331,16 +343,21 @@ cp -r custom_components/echorosetta <HA配置目录>/custom_components/
 
 | 档位 | 做法 | 适合 |
 | --- | --- | --- |
-| **闪避**（默认） | 先把音量压到 0，压到它把这句说完（按字数估，上限 5 秒） | 绝大多数型号，含 L05C 这类暂停无效的 |
+| **闪避**（默认） | 先把音量压到 0，按它这句话的字数压（0.6 ~ 2.5 秒） | 绝大多数型号，含 L05C 这类暂停无效的 |
 | **温和** | 只暂停 | L17A 这类暂停真的生效的，少一条音量命令 |
 
 音量 0 只是让它「听不见」，播放还在往前走。**压多久不拍脑袋**：按小爱这句回复的
-字数估（0.22 秒 / 字），再扣掉已经过去的秒数 —— 「没有发现可以操作的洗衣机，
-先去米家绑定设备吧」22 个字要念 4.8 秒，就压 4.8 秒；它只回一句「好的」，0.6 秒就够。
+**整句**字数估（0.22 秒 / 字 + 0.3 秒），最短 0.6 秒、最长 2.5 秒 —— 它只回一句
+「好的」压 0.6 秒就够，回一长串「没有发现可以操作的洗衣机，先去米家绑定设备吧」
+就压满 2.5 秒。
 
-压久一点不会让我们的回话更晚：实测音箱是**排队播**的，我们的「好的」本来就排在
-小爱后面才出声（小爱整句说完，我们的两句才连着响）。所以压到它说完只是把它的废话
-静音掉，白赚。
+**不扣「已经过去几秒」**：记录时间到我们动手之间隔着采集轮询和推送，实测 1~7 秒不等，
+但小爱的**播报**并不跟着这段延迟走（记录 19:13:37，19:13:44 才动手，用户听到的却是
+「只漏了开头两个字」）。按记录时间扣减，晚到 7 秒就直接回落成 0.6 秒 —— 等于没压。
+只有晚到 12 秒以上才认「它早念完了」，不再压。
+
+上限 2.5 秒是为了别挡住自己插话的窗口：实测音箱是**排队播**的，我们的「好的」本来就
+排在小爱后面出声，压住只是把它的废话静音掉；但压太久会把我们自己的补话也顶到很后面。
 
 音量原值会落盘：进程崩了、HA 重启了，下次启动发现音量还压在 0 就自动还回去
 （只在「现在还是 0」时才动，不碰你自己调的音量）。纯停嘴（不补话）时压 2.5 秒再恢复。
@@ -529,7 +546,7 @@ data: { query: "北卧空调调到24度" }
 三条必须知道：
 
 - 升级只改**容器内**的代码，`docker compose up -d --build` 重建镜像会覆盖回去。  
-  长期还是应该发镜像、拉新镜像重启（这条链路留给愿意搭镜像仓库的人）。
+  长期还是用镜像：`docker pull ghcr.io/fanmr/echorosetta:latest`，再重建容器。
 - 只有**内网/本机**发起的升级才会执行 —— 页面默认没有鉴权（可以在设置里设管理密码），
   而升级会整体替换代码，别裸奔到公网。
 - `data/` 不受影响：配置、登录态、采集记录都不在 `app/` 里。
