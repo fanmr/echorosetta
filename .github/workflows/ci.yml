@@ -102,11 +102,15 @@ jobs:
         run: docker rm -f smoke || true
 
   # 只在打 tag 或手动触发时跑：QEMU 模拟 arm64 构建慢，没必要挡住每次 push。
-  # 目的是确认「arm64 也能构建出来」，而不是发布镜像 —— 要推到 ghcr 见文件末尾的说明。
+  # 打 tag 时推到 ghcr，而且要推成「一份多架构 manifest」—— 不是两条独立的单架构 tag，
+  # 否则 arm64 的机器 pull 到的是 amd64 那份，起不来。
   multiarch:
-    name: 多架构构建（amd64 + arm64）
+    name: 多架构镜像（amd64 + arm64 → ghcr）
     if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write          # 推 ghcr 要这个；job 级 permissions 会覆盖顶层的
     steps:
       - uses: actions/checkout@v7
 
@@ -114,11 +118,47 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
-      - name: 构建两种架构（不推送）
+      - name: 登录 ghcr（只有打 tag 才推）
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 算镜像标签
+        id: img
+        run: |
+          ver=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' app/__init__.py)
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME#v}"
+            minor=$(echo "$tag" | cut -d. -f1,2)
+            # v0.6.0 → 0.6.0 / 0.6 / latest（同一个 digest，multiplatform manifest）
+            {
+              echo "tags<<EOF"
+              echo "$img:$tag"
+              echo "$img:$minor"
+              echo "$img:latest"
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            echo "镜像标签：$img:$tag、$img:$minor、$img:latest"
+          else
+            echo "tags=$img:dev" >> "$GITHUB_OUTPUT"
+            echo "手动触发：只构建不推送"
+          fi
+
+      - name: 构建并推送两种架构
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64
-          push: false
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.img.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.event.repository.html_url }}
+            org.opencontainers.image.version=${{ steps.img.outputs.ver }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
