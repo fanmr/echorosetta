@@ -24,6 +24,9 @@ _lock = threading.Lock()
 _items = {}        # rid -> trace
 _order = []        # 插入顺序，用来淘汰最旧的
 _loaded = False
+# HA 集成最近一次自报的版本。回执里带 `agent`（0.6.0 起），集成升级后
+# 第一句对话就会更新过来；「关于」页拿它和采集器版本比，提示用户去 HA 升级。
+_agent = {"version": "", "at": 0}
 
 
 def _load():
@@ -46,6 +49,10 @@ def _load():
         if rid not in _items:
             _order.append(rid)
         _items[rid] = t
+        # 重启后不用等下一句对话：回执里记过集成版本，就接着用最后一条
+        if t.get("agent"):
+            _agent["version"] = str(t["agent"])
+            _agent["at"] = int(t.get("at") or 0)
 
 
 def _save():
@@ -78,6 +85,9 @@ def put(t):
             while len(_order) > KEEP:
                 _items.pop(_order.pop(0), None)
         _items[rid] = t
+        if t.get("agent"):
+            _agent["version"] = str(t["agent"])
+            _agent["at"] = int(time.time())
         _save()
     return True
 
@@ -96,3 +106,15 @@ def count():
     with _lock:
         _load()
         return len(_items)
+
+
+def agent():
+    """HA 集成最近一次自报的版本。
+
+    `version` 为空有两种可能，前端要分开说：
+      - `traces` 也是 0 → 没装集成，或者从没接管过；
+      - `traces` 大于 0 → 集成在回传结果，但它比 0.6.0 旧（那之前不带版本号）。
+    """
+    with _lock:
+        _load()
+        return {"version": _agent["version"], "at": _agent["at"], "traces": len(_items)}

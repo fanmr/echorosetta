@@ -778,6 +778,7 @@ async function loadAbout() {
     text('ab-run', v.docker ? 'Docker 容器' : '本机直接运行');
     text('ab-dir', v.app_root || '—');
     text('ab-repo', 'github.com/' + (v.update_repo || ''));
+    paintIntegration(v.integration || {}, v.version);
     const l = v.last || {};
     if (l.to) {
       $('ab-last-card').hidden = false;
@@ -790,6 +791,70 @@ async function loadAbout() {
   } catch (e) {
     text('ab-ver', '拿不到版本信息');
     text('ab-meta', e.message);
+  }
+}
+
+/* 版本比较：只按数字段比（0.10 > 0.9，字符串比会反过来） */
+function cmpVer(a, b) {
+  const pa = String(a || '').split('.').map((x) => parseInt(x, 10) || 0);
+  const pb = String(b || '').split('.').map((x) => parseInt(x, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0;
+    const y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+
+/* HA 集成版本：集成每次回执都自报版本（0.6.0 起），拿它和采集器版本比。
+   两边同号发布 —— 集成落后就直接告诉用户去 HA 更新，而不是让人自己猜。
+   三种情况要分开说：
+     - 没有回执也没有版本 → 没装集成（或装了但从没接管过），整块不显示；
+     - 有回执但没版本 → 集成比 0.6.0 旧，那之前不带这个字段；
+     - 有版本 → 比大小。 */
+function paintIntegration(it, cur) {
+  const card = $('ab-ha-card');
+  const ver = it.version || '';
+  if (!ver && !it.traces) {
+    card.hidden = true;
+    return;
+  }
+  card.hidden = false;
+  const bv = $('ab-ha-ver');
+  const bs = $('ab-ha-state');
+  const msg = $('ab-ha-msg');
+  text('ab-ha-when', it.at ? '最近回执 ' + new Date(it.at * 1000).toLocaleString() : '');
+  msg.hidden = true;
+  msg.textContent = '';
+
+  if (!ver) {
+    text('ab-ha-ver', '未知（0.6.0 及更早）');
+    bv.className = 'warn';
+    text('ab-ha-state', '该更新了');
+    bs.className = 'warn';
+    msg.textContent = '检测到 HA 集成在回传执行结果，但它没上报版本 —— 0.6.0 及更早的集成'
+      + '不带这个字段。去 HA 的应用市场（HACS）点更新、重启 HA，这里就能显示版本了。';
+    msg.hidden = false;
+    return;
+  }
+
+  text('ab-ha-ver', 'v' + ver);
+  bv.className = '';
+  const d = cmpVer(ver, cur);
+  if (d < 0) {
+    text('ab-ha-state', '可更新到 v' + cur);
+    bs.className = 'warn';
+    msg.textContent = 'HA 集成比采集器旧（两边同号发布）。去 HA 的应用市场（HACS）点更新，'
+      + '再重启 HA；手动装的就把 custom_components/echorosetta 整个覆盖过去。';
+    msg.hidden = false;
+  } else if (d > 0) {
+    text('ab-ha-state', '比采集器新');
+    bs.className = 'warn';
+    msg.textContent = 'HA 集成比这个采集器新 —— 采集器也该升一下，两边版本一致才不会有行为差异。';
+    msg.hidden = false;
+  } else {
+    text('ab-ha-state', '已是最新');
+    bs.className = 'good';
   }
 }
 

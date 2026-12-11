@@ -387,6 +387,16 @@ button:disabled, button:disabled:hover {
   font-variant-numeric: tabular-nums;
 }
 .row-item > b.bad { color: var(--bad); }
+.row-item > b.warn { color: var(--warn); }
+.row-item > b.good { color: var(--ok); }
+
+/* 卡片里的一段说明（.card 自己已经有 22px 内边距，这里不再加左右） */
+.card-note {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
 
 .muted { color: var(--muted); font-size: 13.5px; }
 .note { color: var(--muted); font-size: 13px; line-height: 1.7; margin: 12px 0 0; }

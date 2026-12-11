@@ -30,6 +30,12 @@ CONFIRM_WORDS = ("好的", "好", "好呀", "好吧", "确定", "确认", "是�
                  "可以", "行", "嗯", "启动", "开始", "开吧", "执行", "确定启动")
 CONFIRM_TTL = 60      # 秒：这么久还没答，就当没这回事
 
+# 集成自己的版本：async_setup_entry 里从 HA 的集成元数据取（就是 manifest.json
+# 里那个 version，不在这里再写一份字面量，发版时少一处会漏改的地方）。
+# 回执带上它，采集器的「关于」页就能和采集器版本对比、提示去 HA 更新 ——
+# 两边版本对不上时，用户本来是完全看不出来的。
+_VERSION = ""
+
 # 哪些动作要确认。「打开」不算——那只是通电，跟开灯一样；真正会动起来的是
 # 「启动」，真正会打断正在洗的是「关闭」。以前只看「开」，说「打开洗衣机」也会
 # 被拦下来问「确定要启动吗」，用户答完机器真开始洗了。
@@ -228,6 +234,16 @@ def _notify_for(hass, speaker):
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     data = {**entry.data, **entry.options}
     webhook_id = data.get("webhook_id")
+
+    # 版本只取一次：HA 已经把 manifest.json 读进 Integration 对象，比我们自己去
+    # 读文件干净（事件循环里做文件 IO 会被 HA 念叨）。
+    global _VERSION
+    try:
+        from homeassistant.loader import async_get_integration
+
+        _VERSION = str(getattr(await async_get_integration(hass, DOMAIN), "version", "") or "")
+    except Exception as exc:      # noqa: BLE001 —— 取不到就当没版本，别耽误接管
+        _LOGGER.debug("取集成版本失败: %s", exc)
 
     # 上次「闪避」压了音量、还没还回去就重启了：先把音量还原，
     # 否则那台音箱会一直哑着，用户只会觉得「集成把音箱弄坏了」
@@ -787,6 +803,7 @@ def _new_trace(payload, request=None, entry=None):
         "query": str(payload.get("query") or ""),
         "device": str(dev.get("name") or ""),
         "at": int(time.time()),
+        "agent": _VERSION,   # 集成版本，采集器「关于」页靠它提示去 HA 升级
         "hush": None,      # 有没有打断小爱、补了什么话
         "action": None,    # 动了哪个实体、什么动作
         "verify": None,    # 回查结果

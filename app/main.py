@@ -298,6 +298,8 @@ def api_version():
         "docker": updater.in_docker(),
         "update_repo": updater.REPO,
         "last": updater.last_update(),
+        # HA 集成那边自报的版本（回执里带的），「关于」页据此提示去 HA 升级
+        "integration": trace.agent(),
     }
 
 

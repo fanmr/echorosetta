@@ -533,6 +533,14 @@ data: { query: "北卧空调调到24度" }
 The **About** page shows the current version and can check for updates, install them in one
 click and roll back if something breaks.
 
+It also carries a **HA integration** card: the integration stamps its own version on every
+execution receipt it sends back, and the collector compares it with its own. Older than the
+collector → "可更新到 v0.6.0" (update available), telling you to press Update in the HA app
+marketplace (HACS) and restart HA; equal → "已是最新" (up to date). The card stays hidden when no
+integration is installed (or it never took anything over). Integrations older than 0.6.1 do not
+send a version at all, so the card says "未知（0.6.0 及更早）" and asks you to update. Previously a
+version mismatch was simply invisible.
+
 It **only reads GitHub Releases** — there is no update-source field. It reads this
 repository's `releases/latest`, takes `tag_name` as the version and the first `.tar.gz` asset as
 the package, and verifies it against a `.sha256` asset when present.

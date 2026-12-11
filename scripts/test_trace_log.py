@@ -14,6 +14,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TMP = tempfile.mkdtemp(prefix="echorosetta-tracelog-")
@@ -164,6 +165,37 @@ if names:
     with open(os.path.join(d, names[-1]), encoding="utf-8") as f:
         rows = [json.loads(x) for x in f if x.strip()]
     check("盘上有 HA 那几行", any("HA ·" in r.get("msg", "") for r in rows), rows[-3:])
+
+print("\n== 9. HA 集成版本（「关于」页靠它提示去 HA 升级）==")
+main.trace.put({"rid": "ag1", "agent": "0.6.0", "at": int(time.time())})
+a = main.trace.agent()
+check("回执里的版本被记住", a["version"] == "0.6.0", a)
+check("带回执条数（0 条 = 没装集成）", a["traces"] >= 1, a)
+check("api/version 里带 integration", "integration" in main.api_version(), main.api_version())
+
+main.trace.put({"rid": "ag2", "at": int(time.time())})
+check("没带版本的回执不会把已知版本清掉", main.trace.agent()["version"] == "0.6.0",
+      main.trace.agent())
+
+# 重启：内存清空，从 traces.json 回填 —— 不用等用户再说一句话
+main.trace._loaded = False
+with main.trace._lock:
+    main.trace._items.clear()
+    main.trace._order.clear()
+    main.trace._agent.update({"version": "", "at": 0})
+a = main.trace.agent()
+check("重启后从 traces.json 恢复版本", a["version"] == "0.6.0", a)
+check("恢复后回执条数还在", a["traces"] >= 1, a)
+
+# 0.6.0 之前的集成不带 agent：有回执、没版本，前端要说「旧版该更新」而不是「没装」
+main.trace._loaded = True      # 假装已加载，别再读盘把版本捞回来
+with main.trace._lock:
+    main.trace._items.clear()
+    main.trace._order.clear()
+    main.trace._agent.update({"version": "", "at": 0})
+main.trace.put({"rid": "old1", "at": int(time.time())})
+a = main.trace.agent()
+check("旧版集成：有回执但没有版本", a["version"] == "" and a["traces"] == 1, a)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("\n%d 项通过，%d 项失败" % (len(ok), len(bad)))
