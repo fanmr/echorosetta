@@ -15,6 +15,7 @@ MAX_KNOWN = 5000            # 去重集合上限
 GAP_MIN = 0.15              # 台间最小间隔：再小请求就挤到一起了
 FLAKY_TRIES = 3             # code=999 时同一轮最多试几次（约 13% 的请求会撞上）
 FLAKY_GAP = 0.4             # 两次之间隔多久：实测单次抖动 ≤1 秒，0.4 秒够躲过去
+FLAKY_LOUD_AFTER = 4.0      # 抖动连续超过这么久才记一条日志：单次的根本不报
 GAP_MAX = 1.0               # 台间最大间隔：别为了一台音箱等太久
 RECENT_KEEP = 12            # 内存里留几条「最近听到」（界面显示 3 条，其余给回执追）
 RECENT_FRESH = 24 * 3600    # 回填时只认这么久以内的记录：音箱会重发几天前的老记录
@@ -105,7 +106,6 @@ class Poller:
         self._logged_in_warned = False
         self._bad_warned = set()
         self._retry_logged = 0.0     # 上次记「网络抖了一下」的时间
-        self._flaky_logged = 0.0     # 上次记「小米抖了一下」的时间（同样限流，别刷屏）
         self._biz_error = False      # 本轮失败里有没有业务错误（决定要不要换 token）
         self._round_device_failed = False
         self._fail_streak = 0        # 连续多少轮一台都没成功
@@ -402,7 +402,7 @@ class Poller:
                    "name": (dev or {}).get("name") or did,
                    "hardware": (dev or {}).get("hardware") or "",
                    "ok": None, "last_ok": 0, "last_error": "", "records": 0,
-                   "fails": 0, "flaky": 0,
+                   "fails": 0, "flaky": 0, "flaky_since": 0.0, "flaky_loud": False,
                    # 排期用：刚启动时给满一个 QUIET_AFTER 的宽限期，
                    # 别一上来就把还没听到过话的音箱判成「安静」
                    "last_heard": time.time(), "next_due": 0.0,
@@ -486,6 +486,9 @@ class Poller:
             st["ok"] = True
             st["last_ok"] = int(time.time())
             st["last_error"] = ""
+            # 抖动结束了：下次再抖重新计时、重新允许报一条
+            st["flaky_since"] = 0.0
+            st["flaky_loud"] = False
             if fails:
                 self.log("%s已恢复（之前连续失败 %d 次）" % (self._tag(dev), fails), "info")
             return "ok"
@@ -497,10 +500,21 @@ class Poller:
         if _flaky(exc):
             # 重试三次还是 999：这一轮跳过（1 秒后的下一轮自然补上）。
             # 不算这台失败（界面别变红）、不换 token（以前就是这么把好 token 扔掉的）。
+            now = time.time()
+            if not st.get("flaky_since"):
+                st["flaky_since"] = now
             st["flaky"] = int(st.get("flaky") or 0) + 1
             with self._lock:
                 self.state["flaky"] += 1
-            self._flaky_note(dev, exc)
+            # 单个 999 大约占 13% 的请求，撞上了就跳过、下一轮再拉，
+            # 属于完全正常的噪音 —— 一次都不报。只有抖动持续到
+            # FLAKY_LOUD_AFTER 秒还没好（跨了好几轮），才记一条；
+            # 一次抖动只记一条，恢复后重新算。
+            if (not st.get("flaky_loud")
+                    and now - float(st["flaky_since"]) >= FLAKY_LOUD_AFTER):
+                st["flaky_loud"] = True
+                self.log("%s小米抖动超过 %d 秒还没好，这轮跳过，下一轮自动补"
+                         % (self._tag(dev), int(FLAKY_LOUD_AFTER)), "info")
             return "flaky"
         fails = int(st.get("fails") or 0) + 1
         st["fails"] = fails
@@ -514,17 +528,6 @@ class Poller:
             self._biz_error = True
         self._error(msg, dev, fails)
         return "fail"
-
-    def _flaky_note(self, dev, exc):
-        """抖动也留个痕：10 分钟最多一条，级别 info（不是错误）。"""
-        now = time.time()
-        with self._lock:
-            if now - self._flaky_logged < RETRY_LOG_GAP:
-                return
-            self._flaky_logged = now
-            n = self.state["flaky"]
-        self.log("%s小米抖了一下（%s），这轮跳过，下一轮自动补（累计 %d 次）"
-                 % (self._tag(dev), _brief(exc), n), "info")
 
     def _all_devices_failing(self, devs):
         """所有音箱都在连续失败里吗？

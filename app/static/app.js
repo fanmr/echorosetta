@@ -161,7 +161,6 @@ function renderLast(recs) {
   const box = $('st-flow');
   const list = (recs || []).filter((r) => r && r.query);
   if (!list.length) {
-    text('st-when', '');
     lastSig = '';
     if (!box.querySelector('.empty')) {
       box.innerHTML = '<p class="empty">还没有听到对话。对着音箱说一句试试。</p>';
@@ -169,9 +168,7 @@ function renderLast(recs) {
     return;
   }
 
-  const devName = (list[0].device && list[0].device.name) || '';
-  text('st-when', [whenText(list[0].t), devName].filter(Boolean).join(' · '));
-
+  // 哪台音箱、几点：挂在每段「听到」的右侧（见 drawOne），卡片头不再重复一遍
   // 每 2 秒刷一次状态：内容没变就别重建 DOM（会打断选中文字、还会闪一下）。
   // 回执到达会换 at，所以「结果」由「已下发」变成「没响应」时能及时重画。
   const sig = list.map((r) => (r.rid || r.t) + '|' + (r.trace ? String(r.trace.at) : '-')).join('~');
@@ -392,17 +389,6 @@ function muted(words, cls) {
 }
 
 // t 是采集器写的本地时间（YYYY-MM-DDTHH:MM:SS）
-function whenText(t) {
-  const d = parseT(t);
-  if (!d) return '';
-  const diff = (Date.now() - d.getTime()) / 1000;
-  if (diff >= 0 && diff < 60) return '刚刚';
-  if (diff >= 0 && diff < 3600) return Math.round(diff / 60) + ' 分钟前';
-  const hm = hmOf(d);
-  const today = new Date().toDateString() === d.toDateString();
-  // 跨天的记录只写「17:57」会让人以为是今天的，带上日期
-  return today ? hm : ((d.getMonth() + 1) + '月' + d.getDate() + '日 ' + hm);
-}
 
 // 步骤里给绝对时刻，:17 这种相对时间放在标题旁边容易看错是哪句
 function clockOf(t) {

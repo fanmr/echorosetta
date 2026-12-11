@@ -19,6 +19,7 @@ import socket
 import ssl
 import sys
 import tempfile
+import time
 import urllib.error
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -315,7 +316,6 @@ st["fails"] = 0
 st["flaky"] = 0
 st["ok"] = None
 p._biz_error = False
-p._flaky_logged = 0
 res = p._poll_device(dev)
 check("999 后立刻重发一次就拿到（约 13% 的请求会撞上，这层重试不能删）",
       res == "ok" and calls["n"] == 2, (res, calls))
@@ -339,15 +339,39 @@ res = p._poll_device(dev)
 check("连撞三次才跳过本轮", res == "flaky" and calls["n"] == 3, (res, calls))
 check("跳过也不算这台失败", st.get("fails") == 0, st)
 check("跳过不要求换 token", p._biz_error is False, p._biz_error)
-check("跳过记一条 info，不是 warn", [l[0] for l in lines] == ["info"], lines)
+check("单次抖动不写日志（约 13% 的请求都会撞上，报了就是刷屏）", lines == [], lines)
 check("跳过单独计数", st.get("flaky") == 1 and p.state["flaky"] == before + 1,
       (st.get("flaky"), p.state["flaky"], before))
 check("界面别变红", st.get("ok") is not False, st.get("ok"))
+check("开始计时", float(st.get("flaky_since") or 0) > 0, st.get("flaky_since"))
 
 lines.clear()
 p._poll_device(dev)
-check("10 分钟内只记一条日志", lines == [], lines)
+check("抖到第二轮还不报（还没到 4 秒）", lines == [], lines)
 check("但计数照样累加", st.get("flaky") == 2, st.get("flaky"))
+
+# 抖过 4 秒还没好：才记一条，而且不写次数
+st["flaky_since"] = time.time() - 5
+lines.clear()
+p._poll_device(dev)
+check("抖动超过 4 秒才记一条 info",
+      [l[0] for l in lines] == ["info"] and "超过 4 秒" in lines[0][1], lines)
+check("日志里不写次数", "累计" not in lines[0][1] and "次" not in lines[0][1], lines[0][1])
+
+lines.clear()
+p._poll_device(dev)
+check("一次抖动只记一条，报过就不再刷", lines == [], lines)
+
+# 恢复：计时清零，下次抖重新算
+xiaomi.conversations = lambda *a, **k: []      # 桩成「拉到了但没新记录」
+p._poll_device(dev)
+check("恢复后清掉抖动计时", st.get("flaky_since") == 0 and st.get("flaky_loud") is False,
+      (st.get("flaky_since"), st.get("flaky_loud")))
+
+xiaomi.conversations = flaky_always
+lines.clear()
+p._poll_device(dev)
+check("恢复后再抖：重新计时，不立刻报", lines == [], lines)
 
 # 非 999 的业务错误：一次就记错，并要求换 token
 calls["n"] = 0
@@ -360,6 +384,7 @@ def biz(*a, **k):
 
 xiaomi.conversations = biz
 p._biz_error = False
+st["fails"] = 0            # 从头算：第一次真失败该记 warn
 lines.clear()
 res = p._poll_device(dev)
 check("token 失效这类只试一次", calls["n"] == 1 and res == "fail", (calls, res))
