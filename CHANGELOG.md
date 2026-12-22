@@ -5,7 +5,7 @@
 
 <!-- 新改动写在这里，发布时改成 ## [x.y.z] - 日期 -->
 
-## [未发布]
+## [0.6.1] - 2026-12-22
 
 ### Added
 
@@ -371,6 +371,7 @@
 - 网页管理界面：状态、登录、音箱、设置、日志
 - 配套 Home Assistant 自定义集成：实体清单、二次确认、执行后回查
 
+[0.6.1]: https://github.com/fanmr/echorosetta/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/fanmr/echorosetta/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/fanmr/echorosetta/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/fanmr/echorosetta/compare/v0.3.0...v0.4.0

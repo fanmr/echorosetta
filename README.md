@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">  
-  <img alt="version" src="https://img.shields.io/badge/version-0.6.0-blue">  
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.1-blue">  
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">  
   <img alt="python" src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white">  
   <img alt="deps" src="https://img.shields.io/badge/dependencies-0-brightgreen">  
@@ -101,10 +101,10 @@ docker compose up -d --build
 不用 compose 也行。自己构建：
 
 ```bash
-docker build -t echorosetta:0.6.0 .
+docker build -t echorosetta:0.6.1 .
 docker run -d --name echorosetta -p 19991:8080 \
   -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
-  --restart unless-stopped echorosetta:0.6.0
+  --restart unless-stopped echorosetta:0.6.1
 ```
 
 或者直接拉已经构建好的多架构镜像（amd64 + arm64 是同一个 tag，按机器架构自动选）：
@@ -112,10 +112,10 @@ docker run -d --name echorosetta -p 19991:8080 \
 ```bash
 docker run -d --name echorosetta -p 19991:8080 \
   -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
-  --restart unless-stopped ghcr.io/fanmr/echorosetta:0.6.0
+  --restart unless-stopped ghcr.io/fanmr/echorosetta:0.6.1
 ```
 
-> 镜像标签有三种：`0.6.0`（钉死版本）、`0.6`（跟着小版本走）、`latest`。
+> 镜像标签有三种：`0.6.1`（钉死版本）、`0.6`（跟着小版本走）、`latest`。
 > 升级就是 `docker pull ghcr.io/fanmr/echorosetta:latest` 再重建容器，`data/` 不受影响。
 
 > 容器内固定监听 8080，宿主机端口随便改（compose 默认映射到 19991）。  

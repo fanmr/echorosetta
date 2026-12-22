@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-0.6.0-blue">
+  <img alt="version" src="https://img.shields.io/badge/version-0.6.1-blue">
   <img alt="license" src="https://img.shields.io/badge/license-MIT-green">
   <img alt="python" src="https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white">
   <img alt="deps" src="https://img.shields.io/badge/dependencies-0-brightgreen">
@@ -108,7 +108,7 @@ Or pull the prebuilt multi-arch image from GHCR (amd64 + arm64):
 ```bash
 docker run -d --name echorosetta -p 19991:8080 \
   -v $(pwd)/data:/data -e TZ=Asia/Shanghai \
-  --restart unless-stopped ghcr.io/fanmr/echorosetta:0.6.0
+  --restart unless-stopped ghcr.io/fanmr/echorosetta:0.6.1
 ```
 
 > The code is baked into the image; only `data/` is a volume. After pulling new source you must
