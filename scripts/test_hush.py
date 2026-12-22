@@ -150,43 +150,6 @@ def check(label, cond, detail=""):
     print(("  ✓ " if cond else "  ✗ ") + label + ("" if cond else "  <<< " + str(detail)))
 
 
-print("档位解析")
-check("中文「闪避」", const.norm_hush("闪避") == const.HUSH_DUCK)
-check("英文 duck", const.norm_hush("DUCK") == const.HUSH_DUCK)
-check("中文「温和」", const.norm_hush("温和") == const.HUSH_PAUSE)
-check("认不出来用默认档", const.norm_hush("随便写") == const.DEFAULT_HUSH)
-check("空值也是默认档", const.norm_hush(None) == const.DEFAULT_HUSH)
-
-parsed = const.parse_hush(
-    "北卧音箱 = 闪避\n"
-    "客厅音箱：温和\n"
-    "# 注释行\n"
-    "乱写一行没有等号\n"
-    "media_player.x = duck\n"
-    "只写名字 =\n")
-check("按行解析，坏行忽略", parsed == {"北卧音箱": "duck", "客厅音箱": "pause",
-                                       "media_player.x": "duck"}, parsed)
-check("回显能再解析回来", const.parse_hush(const.hush_text(parsed)) == parsed,
-      const.hush_text(parsed))
-
-print("\n按台选档")
-h = new_hass()
-info = {"_opts": {}, "_dev_name": "北卧音箱"}
-check("没配过 → 默认闪避", init._hush_mode(h, SPK_NB, info) == const.HUSH_DUCK)
-check("默认档可改成温和",
-      init._hush_mode(h, SPK, {"_opts": {const.CONF_HUSH_DEFAULT: "温和"}}) == const.HUSH_PAUSE)
-check("按音箱名单独设",
-      init._hush_mode(h, SPK_NB, {"_opts": {const.CONF_HUSH: {"北卧音箱": "温和"}},
-                                  "_dev_name": "北卧音箱"}) == const.HUSH_PAUSE)
-check("按实体 ID 单独设",
-      init._hush_mode(h, SPK, {"_opts": {const.CONF_HUSH: {SPK: "温和"}}}) == const.HUSH_PAUSE)
-check("HA 里名字多一截也认（北卧音箱 → 北卧音箱 音箱）",
-      init._hush_mode(h, SPK_NB, {"_opts": {const.CONF_HUSH: {"北卧音箱": "温和"}}})
-      == const.HUSH_PAUSE)
-check("没被单独指定的那台还用默认",
-      init._hush_mode(h, SPK, {"_opts": {const.CONF_HUSH: {"北卧音箱": "温和"}}})
-      == const.HUSH_DUCK)
-
 print("\n闪避：压音量与还原")
 
 
@@ -321,16 +284,6 @@ async def t_say():
     check("回执记了档位和「压住了」",
           tr["hush"]["mode"] == "duck" and tr["hush"]["duck"] is True, tr.get("hush"))
     check("回执记了补的话", tr["hush"]["text"] == "好的，开了", tr.get("hush"))
-
-    # 温和档：只暂停，不碰音量
-    h2 = new_hass(0.3)
-    tr2 = {}
-    info2 = {"_tr": tr2, "_opts": {const.CONF_HUSH_DEFAULT: "温和"}}
-    await init._hush_and_say(h2, SPK, NOTIFY, "好的，开了", info2)
-    names2 = [c[0] for c in h2.services.calls]
-    check("温和档只暂停 + 补话",
-          names2 == ["media_player.media_pause", "notify.send_message"], names2)
-    check("温和档回执写 pause", tr2["hush"]["mode"] == "pause", tr2.get("hush"))
 
     # 只停嘴（不补话）：先压住，过一会儿再还回去
     loop = Loop()

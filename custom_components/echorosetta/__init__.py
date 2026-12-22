@@ -19,10 +19,9 @@ from homeassistant.helpers.storage import Store
 
 from . import control
 from .const import (
-    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_HUSH,
-    CONF_HUSH_DEFAULT, CONF_MI_ENTITIES, CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE,
-    CONF_VERIFY, DEFAULT_HUSH, DEFAULT_VERIFY, DOMAIN, HUSH_DUCK, HUSH_PAUSE,
-    entity_list, norm_hush,
+    CONF_ALIASES, CONF_CONFIRM, CONF_ENABLED, CONF_ENTITIES, CONF_MI_ENTITIES,
+    CONF_SPEAKER, CONF_SPEAKERS, CONF_TRACE, CONF_VERIFY, DEFAULT_VERIFY, DOMAIN,
+    entity_list,
 )
 
 # 二次确认：这些词算「同意执行」（比对前先去标点、空白和尾部语气词）
@@ -327,7 +326,6 @@ async def _handle(hass: HomeAssistant, entry: ConfigEntry, payload: dict,
 
     info = hass.data.setdefault(DOMAIN, {}).setdefault(entry.entry_id, {})
     info["_tr"] = tr        # _act / _execute 直接往里填，省得一路传参数
-    info["_opts"] = opts    # 压住小爱的档位在设置里，_hush_and_say 要按台查
     info["_dev_name"] = device_name
     # 「要压多久」靠这两样算：小爱回了多长、这句是几点发生的（见 _mask_len）
     info["_answer"] = str(payload.get("answer") or "")
@@ -655,7 +653,7 @@ async def _execute(hass: HomeAssistant, opts: dict, info: dict, *, entity_id: st
     #    mask 按它这句回复还剩多少字算（长回复能压到 5 秒），
     #    hold 是兜底：万一后面抛异常没人调 _speak，也会自己还回去。
     mask = _mask_len(info)
-    _, ducked = await _hush(
+    ducked = await _hush(
         hass, speaker, info, mask=mask,
         hold=(delay + mask + 2.0) if delay > 0 else None)
 
@@ -1160,37 +1158,6 @@ def _schedule_unduck(hass, speaker, delay=DUCK_HOLD):
         return False
 
 
-def _hush_mode(hass, speaker, info=None):
-    """这台音箱该用哪一档：先看单独指定的，再看默认。
-
-    单独指定的 key 可以是实体 ID，也可以是采集器报上来的音箱名
-    （「北卧音箱」）—— 后者才是用户在设置页里看得见的名字。
-    """
-    opts = (info or {}).get("_opts") or {}
-    modes = opts.get(CONF_HUSH)
-    if isinstance(modes, dict) and modes:
-        keys = [str(speaker or "")]
-        state = hass.states.get(speaker) if speaker else None
-        if state is not None:
-            fname = (state.attributes or {}).get("friendly_name")
-            if fname:
-                keys.append(str(fname))
-        dev = (info or {}).get("_dev_name")
-        if dev:
-            keys.append(str(dev))
-        keys = [k for k in keys if k]
-        for key in keys:
-            if key in modes:
-                return norm_hush(modes[key])
-        # 名字对不上整串时退一步：HA 里的名字常是「北卧音箱 音箱」，用户只会写「北卧音箱」
-        for key in keys:
-            for name, mode in modes.items():
-                name = str(name or "")
-                if len(name) >= 2 and (name in key or key in name):
-                    return norm_hush(mode)
-    return norm_hush(opts.get(CONF_HUSH_DEFAULT))
-
-
 def _payload_time(t) -> float:
     """记录里的本地时间（2026-12-10T18:49:30）→ 时间戳；解析不了返回 0。"""
     try:
@@ -1235,8 +1202,14 @@ def _mask_len(info) -> float:
 
 
 async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
-                hold: float | None = None, mask: float | None = None):
-    """打断小爱：按这台音箱的档位压音量 / 暂停。返回 (mode, ducked)。
+                hold: float | None = None, mask: float | None = None) -> bool:
+    """打断小爱：先把音量压到 0、再暂停。返回压没压住（ducked）。
+
+    为什么同时压音量又暂停：拉云端对话记录天生比小爱慢 1~2 秒，等我们动手时
+    它已经在说了；而 media_pause 在 L05C 这类老音箱上不生效（状态永远停在 on）。
+    音量归零把「打断生效前的那一小段」遮掉，再恢复音量补话 —— 实测这是唯一
+    对老音箱也有效的办法（思路来自 TrackFerry）。没有 volume_level 属性的
+    老固件压不了音量，这里自然退回「只暂停」（ducked=False）。
 
     和 `_hush_and_say` 的区别是**不说话、也不立刻还音量** —— 走「先做后说」的
     执行路径要用它：命令发出去、回查完，才轮到开口（见 `_speak`）。中间这段
@@ -1246,10 +1219,9 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
     就还掉了，定时器到点是空操作（`_unduck` 幂等）。
     """
     if not speaker or str(speaker).startswith("notify."):
-        _trace_hush(info, None, False, speaker)
-        return None, False
+        _trace_hush(info, False, speaker)
+        return False
     talking = _is_talking(hass, speaker)     # 压之前它是不是正在出声（回执里留证）
-    mode = _hush_mode(hass, speaker, info)
 
     async def _pause():
         try:
@@ -1259,11 +1231,8 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
             _LOGGER.debug("暂停音箱失败: %s", exc)
 
     # 两个云命令并发发出去：先压音量、再暂停，串行会白白多等一个往返
-    jobs = [_pause()]
-    if mode == HUSH_DUCK:
-        jobs.insert(0, _duck(hass, speaker))
-    results = await asyncio.gather(*jobs, return_exceptions=True)
-    ducked = mode == HUSH_DUCK and results[0] is True   # 异常对象也是真值，必须比 is True
+    results = await asyncio.gather(_duck(hass, speaker), _pause(), return_exceptions=True)
+    ducked = results[0] is True   # 异常对象也是真值，必须比 is True
 
     if ducked:
         # 等它真的静下来再开始计时 —— volume_set 是云端往返，调用返回时设备
@@ -1275,8 +1244,8 @@ async def _hush(hass: HomeAssistant, speaker, info: dict | None = None,
             DUCK_HOLD, (mask or 0) + 0.5)
         if not _schedule_unduck(hass, speaker, delay):
             await _unduck(hass, speaker)
-    _trace_hush(info, mode, ducked, speaker, mask, talking)
-    return mode, ducked
+    _trace_hush(info, ducked, speaker, mask, talking)
+    return ducked
 
 
 async def _speak(hass: HomeAssistant, speaker, notify, text: str,
@@ -1308,15 +1277,15 @@ async def _speak(hass: HomeAssistant, speaker, notify, text: str,
     _trace_said(info, text)
 
 
-def _trace_hush(info, mode, ducked, speaker, mask=None, talking=None) -> None:
-    """回执第三步：压没压住、用的哪档、压了多久。只记第一次，别被后面的「只停嘴」盖掉。"""
+def _trace_hush(info, ducked, speaker, mask=None, talking=None) -> None:
+    """回执第三步：压没压住、压了多久。只记第一次，别被后面的「只停嘴」盖掉。"""
     if info is None:
         return
     tr = info.get("_tr")
     if tr is None or tr.get("hush"):
         return
     tr["hush"] = {"ok": bool(speaker), "text": "", "quiet": not speaker,
-                  "mode": mode or "", "duck": bool(ducked),
+                  "mode": "duck", "duck": bool(ducked),
                   "mask": round(float(mask), 1) if mask else 0,
                   "talking": bool(talking) if talking is not None else None,
                   "why": "" if speaker else "没配上这台音箱，只执行、不吭声"}
@@ -1354,15 +1323,13 @@ async def _hush_and_say(hass: HomeAssistant, speaker, notify, text: str,
     执行路径**不要**用它 —— 那里要先下发、回查，再用 `_speak` 说结果，
     免得先报「好的，开了」、四秒后又说「没响应」。
 
-    压住小爱有两种做法（按音箱选，见 const.HUSH_*）：
-      · 温和：只 media_pause。L17A 这类能正常暂停的够用；
-      · 闪避：先把音量压到 0，再暂停；补话前把音量还回去。
-        拉云端记录天生比小爱慢 1~2 秒，等我们动手时它已经在说了，
-        而 pause 在 L05C 这类老音箱上是空转（状态永远停在 on）。
-        音量归零能把「打断生效前的那一小段」直接遮掉。
+    压住小爱：先把音量压到 0，再暂停；补话前把音量还回去。
+    拉云端记录天生比小爱慢 1~2 秒，等我们动手时它已经在说了，
+    而 pause 在 L05C 这类老音箱上是空转（状态永远停在 on）。
+    音量归零能把「打断生效前的那一小段」直接遮掉。
     """
     mask = _mask_len(info)
-    mode, ducked = await _hush(hass, speaker, info, mask=mask)
+    ducked = await _hush(hass, speaker, info, mask=mask)
     if text:
         if ducked:
             # 压够再还：一压就还（实测只有 60 毫秒）等于没压，还原那一刻

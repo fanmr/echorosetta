@@ -324,8 +324,6 @@ On the **Devices & speakers** screen you also choose the speakers:
 | --- | --- |
 | **Xiaomi speakers** | The speakers the collector is polling; one speaker ↔ one `media_player`. When Xiaoai cannot answer, the integration silences that speaker and replies in its place |
 | **Aliases** | One per line: `switch.xxx = washing machine, tower`. Mis-heard names are the norm; wording here wins |
-| **How to silence** | `duck` (default) or `gentle` — see below |
-| **Per-speaker override** | One per line: `北卧音箱 = gentle`. Which speaker needs which mode has to be tested |
 | **Collector URL** | e.g. `http://192.168.1.10:19991`. Lets HA send receipts back so the status page can draw the whole chain. Leave empty to auto-detect from the webhook source |
 
 Silencing and speaking both happen on the same speaker, so selecting the speaker is enough —
@@ -341,12 +339,11 @@ bedroom strip", it is already halfway through the sentence. That delay is outsid
 (cloud write + the other speaker's polling), so **no amount of muting hides the syllables that
 already came out** — measured: 1.0 s and 1.5 s of muting leak the same number of characters.
 
-What we can do is stop the rest:
-
-| Mode | How | Best for |
-| --- | --- | --- |
-| **Duck** (default) | Volume to 0, then pause; restore the volume before speaking | Almost every model, including L05C where pause does nothing |
-| **Gentle** | Pause only | L17A-class speakers where pause really works; one command less |
+What we can do is stop the rest. The method is fixed: **drop the volume to 0, then pause**
+(for 0.6–2.5 s depending on the reply's length), and restore the volume before speaking.
+Pause alone is not enough — `media_pause` does nothing on old speakers like L05C (state stays
+`on`); only muting hides it. If the `media_player` has no `volume_level` attribute, it falls
+back to pausing only — nothing to configure.
 
 Volume 0 only makes it *inaudible*; playback keeps advancing. **The duration is computed, not
 guessed**: from the full reply's character count (0.22 s/char + 0.3 s), clamped to 0.6–2.5 s.
@@ -366,9 +363,8 @@ The original volume is persisted: if the process crashes or HA restarts with the
 at 0, it is restored on the next start (only when it is still 0, never overriding a volume you
 set yourself). Pure silencing (no reply) holds 2.5 s.
 
-Which mode a speaker needs has to be tested: say "turn on X" and check the third step on the
-status page — `闪避：先压音量再停` (duck worked) or
-`闪避：这台没有音量控制，退回只暂停` (no `volume_level` attribute, fell back to gentle).
+Say "turn on X" and check the third step on the status page — `闪避：先压音量再停` (duck
+worked) or `闪避：这台没有音量控制，退回只暂停` (no `volume_level` attribute, pause only).
 
 #### Acknowledge first, report the result after
 
